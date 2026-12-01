@@ -78,7 +78,10 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let value = value.strip_prefix("bytes ")?;
     let (range, total) = value.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    Some((start.parse().ok()?, end.parse().ok()?, if total == "*" { None } else { total.parse().ok()? }))
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    if end < start { return None; }
+    Some((start, end, if total == "*" { None } else { Some(total.parse().ok()?) }))
 }
 
 /// Resumable single-stream download. A partial file is retained on cancellation.
@@ -248,7 +251,7 @@ mod tests {
     #[test]
     fn rejects_malformed_content_ranges() {
         assert_eq!(parse_content_range("items 100-199/500"), None);
-        assert_eq!(parse_content_range("bytes 199-100/500"), Some((199, 100, Some(500))));
+        assert_eq!(parse_content_range("bytes 199-100/500"), None);
         assert_eq!(parse_content_range("bytes */500"), None);
     }
 
