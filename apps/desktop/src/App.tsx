@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban } from "lucide-react";
+import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban, RefreshCw } from "lucide-react";
 
-type Progress = { task_id: string; received_bytes: number; total_bytes: number | null };
+type Progress = { task_id: string; received_bytes: number; total_bytes: number | null; resumed: boolean };
 type Task = { id: string; url: string; destination: string; state: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted"; received: number; total: number | null; error?: string; created_at?: string };
 type StoredTask = { id: string; url: string; destination: string; state: Task["state"]; received_bytes: number; total_bytes: number | null; error: string | null; created_at: string };
 
@@ -23,7 +23,6 @@ const filenameFromUrl = (value: string) => {
 export default function App() {
   const [url, setUrl] = useState("");
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("Ready for your first download");
 
   useEffect(() => {
@@ -49,7 +48,7 @@ export default function App() {
     if (!destination) return;
     const id = crypto.randomUUID();
     setTasks(old => [{ id, url: clean, destination, state: "queued", received: 0, total: null }, ...old]);
-    setUrl(""); setBusy(true); setNotice("Starting download…");
+    setUrl(""); setNotice("Starting download…");
     try {
       setTasks(old => old.map(t => t.id === id ? { ...t, state: "running" } : t));
       const result = await invoke<{ received_bytes: number; total_bytes: number | null }>("start_download", { taskId: id, url: clean, destination });
@@ -60,7 +59,25 @@ export default function App() {
       const state = message.toLowerCase().includes("cancelled") ? "cancelled" : "failed";
       setTasks(old => old.map(t => t.id === id ? { ...t, state, error: message } : t));
       setNotice(message);
-    } finally { setBusy(false); }
+    }
+  }
+
+
+  async function resumeTask(task: Task) {
+    setTasks(old => old.map(t => t.id === task.id ? { ...t, state: "running", error: undefined } : t));
+    setNotice("Resuming download…");
+    try {
+      const result = await invoke<{ received_bytes: number; total_bytes: number | null }>("start_download", {
+        taskId: task.id, url: task.url, destination: task.destination,
+      });
+      setTasks(old => old.map(t => t.id === task.id ? { ...t, state: "completed", received: result.received_bytes, total: result.total_bytes, error: undefined } : t));
+      setNotice("Download completed.");
+    } catch (e) {
+      const message = String(e);
+      const state = message.toLowerCase().includes("cancelled") ? "cancelled" : "failed";
+      setTasks(old => old.map(t => t.id === task.id ? { ...t, state, error: message } : t));
+      setNotice(message);
+    }
   }
 
   async function cancelTask(id: string) {
@@ -89,7 +106,7 @@ export default function App() {
       </section>
       <section className="add-panel">
         <div className="panel-title"><div className="icon-box"><Link2 size={18}/></div><div><b>New download</b><span>Paste a direct HTTP or HTTPS link</span></div></div>
-        <div className="input-row"><input value={url} onChange={e => setUrl(e.target.value)} onKeyDown={e => e.key === "Enter" && !busy && addDownload()} placeholder="https://example.com/file.zip" aria-label="Download URL"/><button onClick={addDownload} disabled={busy || !url.trim()}><Download size={17}/>{busy ? "Starting…" : "Add download"}</button></div>
+        <div className="input-row"><input value={url} onChange={e => setUrl(e.target.value)} onKeyDown={e => e.key === "Enter" && addDownload()} placeholder="https://example.com/file.zip" aria-label="Download URL"/><button onClick={addDownload} disabled={!url.trim()}><Download size={17}/>Add download</button></div>
         <div className="panel-foot"><ShieldCheck size={14}/> Files are saved only to the destination you choose.</div>
       </section>
       <section className="stats">
@@ -100,7 +117,7 @@ export default function App() {
       <section className="list-panel">
         <div className="list-head"><div><h3>Recent downloads</h3><p>Your current transfer activity</p></div><span className="count">{tasks.length} ITEMS</span></div>
         {tasks.length === 0 ? <div className="empty"><div className="empty-icon"><FolderOpen size={25}/></div><b>No downloads yet</b><span>Your downloads will appear here once you add a link.</span></div> :
-          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div>{task.state === "running" && <button className="icon-button" title="Cancel download" onClick={() => cancelTask(task.id)}><Ban size={16}/></button>}{task.state !== "running" && <button className="icon-button" title="Remove from history" onClick={() => removeTask(task.id)}><Trash2 size={16}/></button>}</article>)}</div>}
+          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div>{task.state === "running" && <button className="icon-button" title="Cancel download" onClick={() => cancelTask(task.id)}><Ban size={16}/></button>}{["cancelled", "interrupted", "failed"].includes(task.state) && <button className="icon-button" title="Resume download" onClick={() => resumeTask(task)}><RefreshCw size={16}/></button>}{task.state !== "running" && <button className="icon-button" title="Remove from history" onClick={() => removeTask(task.id)}><Trash2 size={16}/></button>}</article>)}</div>}
       </section>
       <footer><span>NOVA DOWNLOAD MANAGER <b>0.1.0</b></span><span>{notice}</span></footer>
     </section>
