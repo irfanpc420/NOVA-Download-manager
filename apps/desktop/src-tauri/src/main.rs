@@ -4,7 +4,7 @@ mod store;
 
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
-use nova_download_core::{download_to_path_cancellable, DownloadProgress};
+use nova_download_core::{download_resumable, ResumeProgress};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,7 @@ struct ProgressEvent {
     task_id: String,
     received_bytes: u64,
     total_bytes: Option<u64>,
+    resumed: bool,
 }
 
 #[derive(Serialize)]
@@ -66,7 +67,7 @@ async fn start_download(
         return Err(error);
     }
 
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ResumeProgress>();
     let app_for_events = app.clone();
     let id_for_events = task_id.clone();
 
@@ -76,11 +77,12 @@ async fn start_download(
                 task_id: id_for_events.clone(),
                 received_bytes: progress.received_bytes,
                 total_bytes: progress.total_bytes,
+                resumed: progress.resumed,
             });
         }
     });
 
-    let result = download_to_path_cancellable(
+    let result = download_resumable(
         &url, PathBuf::from(&destination), Some(sender), cancellation,
     ).await;
     let _ = event_task.await;
@@ -96,7 +98,7 @@ async fn start_download(
             })
         }
         Err(error) => {
-            let state = if matches!(&error, nova_download_core::DownloadError::Cancelled) { "cancelled" } else { "failed" };
+            let state = if matches!(&error, nova_download_core::ResumeError::Cancelled) { "cancelled" } else { "failed" };
             let message = error.to_string();
             let _ = store::upsert(&app, &task_id, &url, &destination, state, 0, None, Some(&message));
             Err(message)
