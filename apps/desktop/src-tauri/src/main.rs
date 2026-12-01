@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod store;
+
 use std::path::PathBuf;
 
 use nova_download_core::{download_to_path, DownloadProgress};
@@ -20,12 +22,24 @@ struct DownloadResult {
 }
 
 #[tauri::command]
+async fn list_downloads(app: AppHandle) -> Result<Vec<store::DownloadRecord>, String> {
+    store::list(&app)
+}
+
+#[tauri::command]
+fn delete_download(app: AppHandle, task_id: String) -> Result<(), String> {
+    store::delete(&app, &task_id)
+}
+
+#[tauri::command]
 async fn start_download(
     app: AppHandle,
     task_id: String,
     url: String,
     destination: String,
 ) -> Result<DownloadResult, String> {
+    store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None)?;
+
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
     let app_for_events = app.clone();
     let id_for_events = task_id.clone();
@@ -40,22 +54,30 @@ async fn start_download(
         }
     });
 
-    let result = download_to_path(&url, PathBuf::from(destination), Some(sender))
-        .await
-        .map_err(|error| error.to_string());
+    let result = download_to_path(&url, PathBuf::from(&destination), Some(sender)).await;
+    let _ = event_task.await;
 
-    event_task.abort();
-
-    result.map(|summary| DownloadResult {
-        received_bytes: summary.received_bytes,
-        total_bytes: summary.total_bytes,
-    })
+    match result {
+        Ok(summary) => {
+            store::upsert(&app, &task_id, &url, &destination, "completed",
+                summary.received_bytes, summary.total_bytes, None)?;
+            Ok(DownloadResult {
+                received_bytes: summary.received_bytes,
+                total_bytes: summary.total_bytes,
+            })
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let _ = store::upsert(&app, &task_id, &url, &destination, "failed", 0, None, Some(&message));
+            Err(message)
+        }
+    }
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![start_download])
+        .invoke_handler(tauri::generate_handler![start_download, list_downloads, delete_download])
         .run(tauri::generate_context!())
         .expect("error while running NOVA Download Manager");
 }

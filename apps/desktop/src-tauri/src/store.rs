@@ -1,0 +1,86 @@
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadRecord {
+    pub id: String,
+    pub url: String,
+    pub destination: String,
+    pub state: String,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+fn connection(app: &AppHandle) -> Result<Connection, String> {
+    let mut directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    directory.push("nova-downloads.sqlite3");
+    let db = Connection::open(directory).map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA foreign_keys=ON;
+         CREATE TABLE IF NOT EXISTS downloads (
+           id TEXT PRIMARY KEY NOT NULL,
+           url TEXT NOT NULL,
+           destination TEXT NOT NULL,
+           state TEXT NOT NULL,
+           received_bytes INTEGER NOT NULL DEFAULT 0,
+           total_bytes INTEGER,
+           error TEXT,
+           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+         );"
+    ).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+pub fn upsert(
+    app: &AppHandle,
+    id: &str,
+    url: &str,
+    destination: &str,
+    state: &str,
+    received: u64,
+    total: Option<u64>,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let db = connection(app)?;
+    db.execute(
+        "INSERT INTO downloads (id,url,destination,state,received_bytes,total_bytes,error)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(id) DO UPDATE SET
+           url=excluded.url, destination=excluded.destination, state=excluded.state,
+           received_bytes=excluded.received_bytes, total_bytes=excluded.total_bytes, error=excluded.error",
+        params![id, url, destination, state, received as i64, total.map(|v| v as i64), error],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn list(app: &AppHandle) -> Result<Vec<DownloadRecord>, String> {
+    let db = connection(app)?;
+    let mut statement = db.prepare(
+        "SELECT id,url,destination,state,received_bytes,total_bytes,error,created_at
+         FROM downloads ORDER BY created_at DESC"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| {
+        Ok(DownloadRecord {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            destination: row.get(2)?,
+            state: row.get(3)?,
+            received_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+            total_bytes: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+            error: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    }).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
+    connection(app)?.execute("DELETE FROM downloads WHERE id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}

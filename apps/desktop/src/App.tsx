@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Activity, ArrowDownToLine, CheckCircle2, CirclePause, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle } from "lucide-react";
 
 type Progress = { task_id: string; received_bytes: number; total_bytes: number | null };
-type Task = { id: string; url: string; destination: string; state: "queued" | "running" | "completed" | "failed"; received: number; total: number | null; error?: string };
+type Task = { id: string; url: string; destination: string; state: "queued" | "running" | "completed" | "failed"; received: number; total: number | null; error?: string; created_at?: string };
+type StoredTask = { id: string; url: string; destination: string; state: Task["state"]; received_bytes: number; total_bytes: number | null; error: string | null; created_at: string };
 
 const formatBytes = (n: number) => {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -31,6 +32,10 @@ export default function App() {
       const p = event.payload;
       setTasks(old => old.map(t => t.id === p.task_id ? { ...t, received: p.received_bytes, total: p.total_bytes, state: "running" } : t));
     }).then(fn => { unlisten = fn; });
+    invoke<StoredTask[]>("list_downloads").then(rows => setTasks(rows.map(row => ({
+      id: row.id, url: row.url, destination: row.destination, state: row.state,
+      received: row.received_bytes, total: row.total_bytes, error: row.error ?? undefined, created_at: row.created_at,
+    })))).catch(error => setNotice(String(error)));
     return () => unlisten?.();
   }, []);
 
@@ -57,6 +62,11 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
+  async function removeTask(id: string) {
+    try { await invoke("delete_download", { taskId: id }); setTasks(old => old.filter(t => t.id !== id)); }
+    catch (error) { setNotice(String(error)); }
+  }
+
   return <main className="shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark">N</div><div><b>NOVA</b><span>DOWNLOAD MANAGER</span></div></div>
@@ -77,14 +87,14 @@ export default function App() {
         <div className="panel-foot"><ShieldCheck size={14}/> Files are saved only to the destination you choose.</div>
       </section>
       <section className="stats">
-        <div className="stat"><span>ALL DOWNLOADS</span><b>{tasks.length.toString().padStart(2,"0")}</b><small>In this session</small></div>
+        <div className="stat"><span>ALL DOWNLOADS</span><b>{tasks.length.toString().padStart(2,"0")}</b><small>Saved in this workspace</small></div>
         <div className="stat"><span>ACTIVE</span><b>{active.toString().padStart(2,"0")}</b><small>Currently transferring</small></div>
         <div className="stat"><span>COMPLETED</span><b>{completed.toString().padStart(2,"0")}</b><small>Successfully saved</small></div>
       </section>
       <section className="list-panel">
         <div className="list-head"><div><h3>Recent downloads</h3><p>Your current transfer activity</p></div><span className="count">{tasks.length} ITEMS</span></div>
         {tasks.length === 0 ? <div className="empty"><div className="empty-icon"><FolderOpen size={25}/></div><b>No downloads yet</b><span>Your downloads will appear here once you add a link.</span></div> :
-          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div><button className="icon-button" title="Remove from this session" onClick={() => setTasks(old => old.filter(t => t.id !== task.id))}><Trash2 size={16}/></button></article>)}</div>}
+          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div><button className="icon-button" title="Remove from history" onClick={() => removeTask(task.id)}><Trash2 size={16}/></button></article>)}</div>}
       </section>
       <footer><span>NOVA DOWNLOAD MANAGER <b>0.1.0</b></span><span>{notice}</span></footer>
     </section>
