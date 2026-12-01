@@ -1,5 +1,26 @@
 # Roadmap
 
+## Implementation status (source only; not build-verified)
+
+### Implemented in the repository
+- Rust URL policy and typed errors.
+- Single-stream HTTP transfer with progress, cancellation and no-clobber publication.
+- Validator-backed resume using Range / If-Range, strong ETag or Last-Modified, Content-Range checks, and retained partial files.
+- Bounded retry with exponential backoff for transient network and server errors.
+- Desktop Tauri/React shell, SQLite history, three concurrent transfer slots, queued/running state events, cancellation and resume controls.
+- Android Compose shell, Android DownloadManager integration, share intent, notification permission request, cancel and retry actions, and root-indicator wording that does not claim verified root access.
+
+### Still required before release
+- Automated Rust unit/integration tests and all platform builds.
+- Range probe and multi-connection segmented downloads.
+- Desktop pause control, per-task queue priorities, bandwidth limits and scheduler.
+- Android SAF destination picker, durable app-level history, advanced permission/background capability matrix, and shared Rust engine integration.
+- Browser extension and secure desktop handoff.
+- Checksum verification, duplicate-destination protection, robust filename/content-disposition handling.
+- Windows/macOS/Linux installers, Android signing, update flow, accessibility/localization, security/dependency review and real-device testing.
+
+No item is release-complete until its relevant build/test evidence is recorded.
+
 ## Phase 0 — Foundation
 - [x] Repository initialized.
 - [ ] Product and architecture documentation committed.
