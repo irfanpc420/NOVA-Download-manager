@@ -88,6 +88,58 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((start, end, if total == "*" { None } else { Some(total.parse().ok()?) }))
 }
 
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { max_attempts: 3, initial_delay: Duration::from_secs(1), max_delay: Duration::from_secs(20) }
+    }
+}
+
+fn is_retryable(error: &ResumeError) -> bool {
+    match error {
+        ResumeError::Http(error) => error.is_timeout() || error.is_connect() || error.is_body(),
+        ResumeError::HttpStatus(status) => {
+            *status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+        }
+        _ => false,
+    }
+}
+
+/// Retries transient network/server failures with bounded exponential backoff.
+/// Each attempt re-enters the validator-aware resume path; unsafe partial data is never appended.
+pub async fn download_with_retry(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<ResumeProgress>>,
+    cancellation: CancellationToken,
+    policy: RetryPolicy,
+) -> Result<ResumeSummary, ResumeError> {
+    let attempts = policy.max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match download_resumable(input_url, destination.as_ref(), progress.clone(), cancellation.clone()).await {
+            Ok(summary) => return Ok(summary),
+            Err(error) if attempt < attempts && is_retryable(&error) => {
+                let multiplier = 1_u32 << attempt.saturating_sub(1).min(10);
+                let delay = policy.initial_delay.saturating_mul(multiplier).min(policy.max_delay);
+                tokio::select! {
+                    _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {},
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("max_attempts is normalized to at least one")
+}
+
 /// Resumable single-stream download. A partial file is retained on cancellation.
 /// Resume is attempted only with a saved strong ETag or Last-Modified validator.
 /// A server that ignores Range (200) safely restarts from byte zero.
