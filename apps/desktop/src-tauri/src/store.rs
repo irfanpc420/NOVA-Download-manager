@@ -88,3 +88,11 @@ pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+pub fn set_state(app: &AppHandle, id: &str, state: &str, error: Option<&str>) -> Result<(), String> {
+    connection(app)?.execute(
+        "UPDATE downloads SET state=?2, error=?3 WHERE id=?1",
+        params![id, state, error],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
