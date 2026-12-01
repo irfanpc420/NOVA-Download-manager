@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::{io::AsyncWriteExt, sync::mpsc::UnboundedSender};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::validate_download_url;
@@ -30,6 +31,8 @@ pub enum DownloadError {
     MissingParent,
     #[error("destination already exists: {0}")]
     DestinationExists(PathBuf),
+    #[error("download was cancelled")]
+    Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("server returned unsuccessful status: {0}")]
@@ -40,12 +43,22 @@ pub enum DownloadError {
     LengthMismatch,
 }
 
-/// Downloads one HTTP(S) resource into a temporary file in the destination directory.
-/// The final name is published atomically without replacing an existing file.
+/// Convenience entry point for callers that do not need cancellation.
 pub async fn download_to_path(
     input_url: &str,
     destination: impl AsRef<Path>,
     progress: Option<UnboundedSender<DownloadProgress>>,
+) -> Result<DownloadSummary, DownloadError> {
+    download_to_path_cancellable(input_url, destination, progress, CancellationToken::new()).await
+}
+
+/// Downloads into a temporary file. Cancellation discards the incomplete temporary file;
+/// resumable pause is deliberately a separate feature requiring validator-backed range requests.
+pub async fn download_to_path_cancellable(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<DownloadProgress>>,
+    cancellation: CancellationToken,
 ) -> Result<DownloadSummary, DownloadError> {
     let url = validate_download_url(input_url)?;
     let destination = destination.as_ref().to_path_buf();
@@ -72,7 +85,10 @@ pub async fn download_to_path(
             }))
             .build()?;
 
-        let response = client.get(url).send().await?;
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
+            response = client.get(url).send() => response?,
+        };
         let final_url: &Url = response.url();
         validate_download_url(final_url.as_str())
             .map_err(|error| DownloadError::InvalidRedirect(error.to_string()))?;
@@ -85,9 +101,17 @@ pub async fn download_to_path(
         let mut received_bytes = 0_u64;
         let mut stream = response.bytes_stream();
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else { break };
             let chunk = chunk?;
-            output.write_all(&chunk).await?;
+            tokio::select! {
+                _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
+                result = output.write_all(&chunk) => result?,
+            }
             received_bytes = received_bytes.saturating_add(chunk.len() as u64);
             if let Some(sender) = &progress {
                 let _ = sender.send(DownloadProgress { received_bytes, total_bytes });
@@ -119,7 +143,6 @@ pub async fn download_to_path(
             Ok(summary)
         }
         Err(error) => {
-            // TempPath removes the incomplete file on drop.
             drop(temporary_path);
             Err(error)
         }

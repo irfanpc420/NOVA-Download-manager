@@ -2,11 +2,15 @@
 
 mod store;
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
-use nova_download_core::{download_to_path, DownloadProgress};
+use nova_download_core::{download_to_path_cancellable, DownloadProgress};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct DownloadTasks(Mutex<HashMap<String, CancellationToken>>);
 
 #[derive(Clone, Serialize)]
 struct ProgressEvent {
@@ -32,13 +36,35 @@ fn delete_download(app: AppHandle, task_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn cancel_download(tasks: State<'_, DownloadTasks>, task_id: String) -> Result<(), String> {
+    let guard = tasks.0.lock().map_err(|_| "download task lock is poisoned".to_string())?;
+    match guard.get(&task_id) {
+        Some(token) => { token.cancel(); Ok(()) }
+        None => Err("download is not active".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn start_download(
     app: AppHandle,
+    tasks: State<'_, DownloadTasks>,
     task_id: String,
     url: String,
     destination: String,
 ) -> Result<DownloadResult, String> {
-    store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None)?;
+    let cancellation = CancellationToken::new();
+    {
+        let mut guard = tasks.0.lock().map_err(|_| "download task lock is poisoned".to_string())?;
+        if guard.contains_key(&task_id) {
+            return Err("download task is already active".to_string());
+        }
+        guard.insert(task_id.clone(), cancellation.clone());
+    }
+
+    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None) {
+        if let Ok(mut guard) = tasks.0.lock() { guard.remove(&task_id); }
+        return Err(error);
+    }
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
     let app_for_events = app.clone();
@@ -54,8 +80,11 @@ async fn start_download(
         }
     });
 
-    let result = download_to_path(&url, PathBuf::from(&destination), Some(sender)).await;
+    let result = download_to_path_cancellable(
+        &url, PathBuf::from(&destination), Some(sender), cancellation,
+    ).await;
     let _ = event_task.await;
+    if let Ok(mut guard) = tasks.0.lock() { guard.remove(&task_id); }
 
     match result {
         Ok(summary) => {
@@ -67,8 +96,9 @@ async fn start_download(
             })
         }
         Err(error) => {
+            let state = if matches!(error, nova_download_core::DownloadError::Cancelled) { "cancelled" } else { "failed" };
             let message = error.to_string();
-            let _ = store::upsert(&app, &task_id, &url, &destination, "failed", 0, None, Some(&message));
+            let _ = store::upsert(&app, &task_id, &url, &destination, state, 0, None, Some(&message));
             Err(message)
         }
     }
@@ -76,8 +106,9 @@ async fn start_download(
 
 fn main() {
     tauri::Builder::default()
+        .manage(DownloadTasks::default())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![start_download, list_downloads, delete_download])
+        .invoke_handler(tauri::generate_handler![start_download, list_downloads, delete_download, cancel_download])
         .run(tauri::generate_context!())
         .expect("error while running NOVA Download Manager");
 }
