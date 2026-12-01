@@ -4,7 +4,7 @@ mod store;
 
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}};
 
-use nova_download_core::{download_resumable, ResumeProgress};
+use nova_download_core::{download_with_retry, ResumeProgress, RetryPolicy};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Semaphore;
@@ -111,8 +111,8 @@ async fn start_download(
         }
     });
 
-    let result = download_resumable(
-        &url, PathBuf::from(&destination), Some(sender), cancellation,
+    let result = download_with_retry(
+        &url, PathBuf::from(&destination), Some(sender), cancellation, RetryPolicy::default(),
     ).await;
     let _ = event_task.await;
     drop(permit);
