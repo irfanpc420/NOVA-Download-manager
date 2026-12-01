@@ -62,7 +62,7 @@ pub fn list(app: &AppHandle) -> Result<Vec<DownloadRecord>, String> {
     let db = connection(app)?;
     db.execute(
         "UPDATE downloads SET state='interrupted', error='Application exited before transfer completed'
-         WHERE state='running'", [],
+         WHERE state IN ('running','queued')", [],
     ).map_err(|e| e.to_string())?;
     let mut statement = db.prepare(
         "SELECT id,url,destination,state,received_bytes,total_bytes,error,created_at
