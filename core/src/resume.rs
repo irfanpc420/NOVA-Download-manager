@@ -1,7 +1,7 @@
 use std::{path::{Path, PathBuf}, time::Duration};
 
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{fs, io::{AsyncSeekExt, AsyncWriteExt}, sync::mpsc::UnboundedSender};
@@ -68,6 +68,10 @@ fn sidecar_paths(destination: &Path) -> Result<(PathBuf, PathBuf), ResumeError> 
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+
+fn strong_etag(value: Option<String>) -> Option<String> {
+    value.filter(|tag| !tag.trim_start().starts_with("W/"))
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -162,7 +166,7 @@ pub async fn download_resumable(
         }
         total_bytes = range.2.or(old.total_bytes);
         resumed = true;
-    } else if status.is_success() {
+    } else if status == reqwest::StatusCode::OK {
         // Range was ignored or the server changed representation: never append a full 200 body.
         offset = 0;
         total_bytes = response.content_length();
@@ -173,7 +177,7 @@ pub async fn download_resumable(
 
     let new_metadata = ResumeMetadata {
         url: input_url.to_owned(),
-        etag: header_text(&headers, ETAG).or_else(|| metadata.as_ref().and_then(|m| m.etag.clone())),
+        etag: strong_etag(header_text(&headers, ETAG)).or_else(|| metadata.as_ref().and_then(|m| m.etag.clone())),
         last_modified: header_text(&headers, LAST_MODIFIED).or_else(|| metadata.as_ref().and_then(|m| m.last_modified.clone())),
         total_bytes,
     };
@@ -210,7 +214,9 @@ pub async fn download_resumable(
     if fs::try_exists(&destination).await? {
         return Err(ResumeError::DestinationExists(destination));
     }
-    fs::rename(&part_path, &destination).await?;
+    // Hard-link publication is atomic and fails rather than replacing an existing file.
+    fs::hard_link(&part_path, &destination).await?;
+    fs::remove_file(&part_path).await?;
     let _ = fs::remove_file(&metadata_path).await;
     Ok(ResumeSummary { destination, received_bytes: received, total_bytes, resumed })
 }
