@@ -146,6 +146,7 @@ pub async fn download_resumable(
         .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
 
     let status = response.status();
+    let response_length = response.content_length();
     let headers = response.headers().clone();
     let mut resumed = false;
     let total_bytes;
@@ -163,6 +164,9 @@ pub async fn download_resumable(
             let _ = fs::remove_file(&part_path).await;
             let _ = fs::remove_file(&metadata_path).await;
             return Err(ResumeError::ValidatorChanged);
+        }
+        if let Some(total) = range.2 {
+            if range.1.checked_add(1) != Some(total) { return Err(ResumeError::InvalidContentRange); }
         }
         total_bytes = range.2.or(old.total_bytes);
         resumed = true;
@@ -190,15 +194,21 @@ pub async fn download_resumable(
     let mut stream = response.bytes_stream();
     loop {
         let next = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+            _ = cancellation.cancelled() => {
+                output.flush().await?;
+                output.sync_all().await?;
+                return Err(ResumeError::Cancelled);
+            },
             chunk = stream.next() => chunk,
         };
         let Some(chunk) = next else { break };
         let chunk = chunk?;
-        tokio::select! {
-            _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
-            result = output.write_all(&chunk) => result?,
+        if cancellation.is_cancelled() {
+            output.flush().await?;
+            output.sync_all().await?;
+            return Err(ResumeError::Cancelled);
         }
+        output.write_all(&chunk).await?;
         received = received.saturating_add(chunk.len() as u64);
         if let Some(tx) = &progress {
             let _ = tx.send(ResumeProgress { received_bytes: received, total_bytes, resumed });
@@ -211,6 +221,10 @@ pub async fn download_resumable(
     if let Some(expected) = total_bytes {
         if received != expected { return Err(ResumeError::LengthMismatch); }
     }
+    if resumed {
+        let expected_range_bytes = response_length.ok_or(ResumeError::InvalidContentRange)?;
+        if received.saturating_sub(offset) != expected_range_bytes { return Err(ResumeError::LengthMismatch); }
+    }
     if fs::try_exists(&destination).await? {
         return Err(ResumeError::DestinationExists(destination));
     }
@@ -219,4 +233,28 @@ pub async fn download_resumable(
     fs::remove_file(&part_path).await?;
     let _ = fs::remove_file(&metadata_path).await;
     Ok(ResumeSummary { destination, received_bytes: received, total_bytes, resumed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_content_ranges() {
+        assert_eq!(parse_content_range("bytes 100-199/500"), Some((100, 199, Some(500))));
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+    }
+
+    #[test]
+    fn rejects_malformed_content_ranges() {
+        assert_eq!(parse_content_range("items 100-199/500"), None);
+        assert_eq!(parse_content_range("bytes 199-100/500"), Some((199, 100, Some(500))));
+        assert_eq!(parse_content_range("bytes */500"), None);
+    }
+
+    #[test]
+    fn weak_etags_are_not_resume_validators() {
+        assert_eq!(strong_etag(Some("W/\"weak\"".into())), None);
+        assert_eq!(strong_etag(Some("\"strong\"".into())), Some("\"strong\"".into()));
+    }
 }
