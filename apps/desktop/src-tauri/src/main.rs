@@ -2,7 +2,7 @@
 
 mod store;
 
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}};
+use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 
 use nova_download_core::{download_with_retry, ResumeProgress, RetryPolicy};
 use serde::Serialize;
@@ -93,15 +93,28 @@ async fn start_download(
         }
         permit = slots.acquire_owned() => permit.map_err(|_| "download queue is unavailable".to_string())?,
     };
-    store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None)?;
+    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None) {
+        drop(permit);
+        if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
+        return Err(error);
+    }
     let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: "running".into() });
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ResumeProgress>();
     let app_for_events = app.clone();
     let id_for_events = task_id.clone();
+    let url_for_events = url.clone();
+    let destination_for_events = destination.clone();
 
     let event_task = tauri::async_runtime::spawn(async move {
+        let mut last_persist = tokio::time::Instant::now();
         while let Some(progress) = receiver.recv().await {
+            if last_persist.elapsed() >= Duration::from_millis(750) {
+                let _ = store::upsert(&app_for_events, &id_for_events, &url_for_events,
+                    &destination_for_events, "running", progress.received_bytes,
+                    progress.total_bytes, None);
+                last_persist = tokio::time::Instant::now();
+            }
             let _ = app_for_events.emit("download-progress", ProgressEvent {
                 task_id: id_for_events.clone(),
                 received_bytes: progress.received_bytes,
@@ -132,7 +145,7 @@ async fn start_download(
             let state = if matches!(&error, nova_download_core::ResumeError::Cancelled) { "cancelled" } else { "failed" };
             let message = error.to_string();
             let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: state.into() });
-            let _ = store::upsert(&app, &task_id, &url, &destination, state, 0, None, Some(&message));
+            let _ = store::set_state(&app, &task_id, state, Some(&message));
             Err(message)
         }
     }
