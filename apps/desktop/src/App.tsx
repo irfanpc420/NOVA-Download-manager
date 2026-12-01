@@ -5,7 +5,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban, RefreshCw } from "lucide-react";
 
 type Progress = { task_id: string; received_bytes: number; total_bytes: number | null; resumed: boolean };
-type StateUpdate = { task_id: string; state: Task[\"state\"] };
+type StateUpdate = { task_id: string; state: Task["state"] };
 type Task = { id: string; url: string; destination: string; state: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted"; received: number; total: number | null; error?: string; created_at?: string };
 type StoredTask = { id: string; url: string; destination: string; state: Task["state"]; received_bytes: number; total_bytes: number | null; error: string | null; created_at: string };
 
@@ -33,7 +33,7 @@ export default function App() {
       const p = event.payload;
       setTasks(old => old.map(t => t.id === p.task_id ? { ...t, received: p.received_bytes, total: p.total_bytes, state: "running" } : t));
     }).then(fn => { unlisten = fn; });
-    listen<StateUpdate>(\"download-state\", (event) => {
+    listen<StateUpdate>("download-state", (event) => {
       const update = event.payload;
       setTasks(old => old.map(t => t.id === update.task_id ? { ...t, state: update.state } : t));
     }).then(fn => { unlistenState = fn; });
@@ -56,7 +56,6 @@ export default function App() {
     setTasks(old => [{ id, url: clean, destination, state: "queued", received: 0, total: null }, ...old]);
     setUrl(""); setNotice("Starting download…");
     try {
-      setTasks(old => old.map(t => t.id === id ? { ...t, state: "running" } : t));
       const result = await invoke<{ received_bytes: number; total_bytes: number | null }>("start_download", { taskId: id, url: clean, destination });
       setTasks(old => old.map(t => t.id === id ? { ...t, state: "completed", received: result.received_bytes, total: result.total_bytes } : t));
       setNotice("Download completed.");
@@ -70,7 +69,7 @@ export default function App() {
 
 
   async function resumeTask(task: Task) {
-    setTasks(old => old.map(t => t.id === task.id ? { ...t, state: "running", error: undefined } : t));
+    setTasks(old => old.map(t => t.id === task.id ? { ...t, state: "queued", error: undefined } : t));
     setNotice("Resuming download…");
     try {
       const result = await invoke<{ received_bytes: number; total_bytes: number | null }>("start_download", {
