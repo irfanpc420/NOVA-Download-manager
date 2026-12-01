@@ -5,6 +5,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban, RefreshCw } from "lucide-react";
 
 type Progress = { task_id: string; received_bytes: number; total_bytes: number | null; resumed: boolean };
+type StateUpdate = { task_id: string; state: Task[\"state\"] };
 type Task = { id: string; url: string; destination: string; state: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted"; received: number; total: number | null; error?: string; created_at?: string };
 type StoredTask = { id: string; url: string; destination: string; state: Task["state"]; received_bytes: number; total_bytes: number | null; error: string | null; created_at: string };
 
@@ -27,15 +28,20 @@ export default function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenState: (() => void) | undefined;
     listen<Progress>("download-progress", (event) => {
       const p = event.payload;
       setTasks(old => old.map(t => t.id === p.task_id ? { ...t, received: p.received_bytes, total: p.total_bytes, state: "running" } : t));
     }).then(fn => { unlisten = fn; });
+    listen<StateUpdate>(\"download-state\", (event) => {
+      const update = event.payload;
+      setTasks(old => old.map(t => t.id === update.task_id ? { ...t, state: update.state } : t));
+    }).then(fn => { unlistenState = fn; });
     invoke<StoredTask[]>("list_downloads").then(rows => setTasks(rows.map(row => ({
       id: row.id, url: row.url, destination: row.destination, state: row.state,
       received: row.received_bytes, total: row.total_bytes, error: row.error ?? undefined, created_at: row.created_at,
     })))).catch(error => setNotice(String(error)));
-    return () => unlisten?.();
+    return () => { unlisten?.(); unlistenState?.(); };
   }, []);
 
   const completed = useMemo(() => tasks.filter(t => t.state === "completed").length, [tasks]);
