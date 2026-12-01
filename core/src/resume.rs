@@ -1,4 +1,5 @@
-use std::{path::{Path, PathBuf}, time::Duration};
+use std::{hash::{Hash, Hasher}, path::{Path, PathBuf}, time::Duration};
+use std::collections::hash_map::DefaultHasher;
 
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
@@ -60,10 +61,13 @@ struct ResumeMetadata {
     total_bytes: Option<u64>,
 }
 
-fn sidecar_paths(destination: &Path) -> Result<(PathBuf, PathBuf), ResumeError> {
+fn sidecar_paths(destination: &Path, input_url: &str) -> Result<(PathBuf, PathBuf), ResumeError> {
     let parent = destination.parent().ok_or(ResumeError::MissingParent)?;
     let name = destination.file_name().and_then(|v| v.to_str()).unwrap_or("download");
-    Ok((parent.join(format!(".{name}.nova-part")), parent.join(format!(".{name}.nova-meta"))))
+    let mut hasher = DefaultHasher::new();
+    input_url.hash(&mut hasher);
+    let key = format!("{:016x}", hasher.finish());
+    Ok((parent.join(format!(".{name}.{key}.nova-part")), parent.join(format!(".{name}.{key}.nova-meta"))))
 }
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -98,7 +102,7 @@ pub async fn download_resumable(
     if fs::try_exists(&destination).await? {
         return Err(ResumeError::DestinationExists(destination));
     }
-    let (part_path, metadata_path) = sidecar_paths(&destination)?;
+    let (part_path, metadata_path) = sidecar_paths(&destination, input_url)?;
     let mut metadata: Option<ResumeMetadata> = if fs::try_exists(&metadata_path).await? {
         match fs::read(&metadata_path).await.ok()
             .and_then(|bytes| serde_json::from_slice::<ResumeMetadata>(&bytes).ok()) {
