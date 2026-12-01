@@ -71,7 +71,7 @@ async fn start_download(
     let cancellation = CancellationToken::new();
     let slots = tasks.slots.clone();
     {
-        let mut guard = tasks.0.lock().map_err(|_| "download task lock is poisoned".to_string())?;
+        let mut guard = tasks.active.lock().map_err(|_| "download task lock is poisoned".to_string())?;
         if guard.contains_key(&task_id) {
             return Err("download task is already active".to_string());
         }
@@ -79,7 +79,7 @@ async fn start_download(
     }
 
     if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "queued", 0, None, None) {
-        if let Ok(mut guard) = tasks.0.lock() { guard.remove(&task_id); }
+        if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
         return Err(error);
     }
 
@@ -116,7 +116,7 @@ async fn start_download(
     ).await;
     let _ = event_task.await;
     drop(permit);
-    if let Ok(mut guard) = tasks.0.lock() { guard.remove(&task_id); }
+    if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
 
     match result {
         Ok(summary) => {
