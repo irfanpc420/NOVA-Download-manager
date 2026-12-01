@@ -96,7 +96,7 @@ async fn start_download(
             })
         }
         Err(error) => {
-            let state = if matches!(error, nova_download_core::DownloadError::Cancelled) { "cancelled" } else { "failed" };
+            let state = if matches!(&error, nova_download_core::DownloadError::Cancelled) { "cancelled" } else { "failed" };
             let message = error.to_string();
             let _ = store::upsert(&app, &task_id, &url, &destination, state, 0, None, Some(&message));
             Err(message)
