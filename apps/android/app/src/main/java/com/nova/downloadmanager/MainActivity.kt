@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -35,14 +36,22 @@ private data class TransferRow(
     val status: String,
     val downloaded: Long,
     val total: Long,
-    val reason: String?
+    val reason: String?,
+    val sourceUrl: String
 )
 
 class MainActivity : ComponentActivity() {
     private val manager by lazy { getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager }
+    private val notificationPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        Toast.makeText(this, if (granted) "Notifications enabled." else "Downloads still work; notifications are disabled.", Toast.LENGTH_LONG).show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermissionRequest.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
         val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty() else ""
         setContent { NovaScreen(shared) }
     }
@@ -165,7 +174,27 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             Text(formatBytes(row.downloaded), color = Color(0xFF91A2BC), fontSize = 10.sp)
                                         }
-                                        row.reason?.let { Text(it, color = Color(0xFFFF9A9A), fontSize = 10.sp) }
+                                        row.reason?.let { Text("Reason: $it", color = Color(0xFFFF9A9A), fontSize = 10.sp) }
+                                        if (row.status == "Queued" || row.status == "Downloading" || row.status == "Paused by system") {
+                                            TextButton(onClick = {
+                                                manager.remove(row.id)
+                                                message = "Download cancelled and its temporary data removed."
+                                            }) { Text("Cancel download", color = Color(0xFFFF9A9A)) }
+                                        } else if (row.status == "Failed") {
+                                            TextButton(onClick = {
+                                                try {
+                                                    val retry = DownloadManager.Request(Uri.parse(row.sourceUrl))
+                                                        .setTitle(row.title)
+                                                        .setDescription("Retry · NOVA Download Manager")
+                                                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                                        .setAllowedOverMetered(true)
+                                                        .setAllowedOverRoaming(false)
+                                                        .setDestinationInExternalFilesDir(this@MainActivity, Environment.DIRECTORY_DOWNLOADS, row.title)
+                                                    manager.enqueue(retry)
+                                                    message = "Retry queued."
+                                                } catch (e: Exception) { message = e.message ?: "Retry failed." }
+                                            }) { Text("Retry", color = Color(0xFF9DBBEE)) }
+                                        }
                                     }
                                 }
                             }
@@ -210,6 +239,7 @@ class MainActivity : ComponentActivity() {
             val downloadedCol = it.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
             val totalCol = it.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
             val reasonCol = it.getColumnIndex(DownloadManager.COLUMN_REASON)
+            val uriCol = it.getColumnIndex(DownloadManager.COLUMN_URI)
             while (it.moveToNext()) {
                 val status = when (it.getInt(statusCol)) {
                     DownloadManager.STATUS_PENDING -> "Queued"
@@ -221,7 +251,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val reason = if (status == "Failed" || status.startsWith("Paused")) it.getInt(reasonCol).takeIf { v -> v != 0 }?.toString() else null
                 result += TransferRow(it.getLong(idCol), it.getString(titleCol) ?: "Download", status,
-                    it.getLong(downloadedCol), it.getLong(totalCol), reason)
+                    it.getLong(downloadedCol), it.getLong(totalCol), reason, it.getString(uriCol) ?: "")
             }
         }
         return result
