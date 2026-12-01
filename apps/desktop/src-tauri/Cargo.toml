@@ -1,0 +1,16 @@
+[package]
+name = "nova-download-manager"
+version = "0.1.0"
+description = "NOVA Download Manager desktop application"
+authors = ["NOVA Project"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nova-download-core = { path = "../../../core" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["sync"] }

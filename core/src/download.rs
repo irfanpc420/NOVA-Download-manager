@@ -30,8 +30,6 @@ pub enum DownloadError {
     MissingParent,
     #[error("destination already exists: {0}")]
     DestinationExists(PathBuf),
-    #[error("temporary file already exists: {0}")]
-    TemporaryFileExists(PathBuf),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("server returned unsuccessful status: {0}")]
@@ -42,8 +40,8 @@ pub enum DownloadError {
     LengthMismatch,
 }
 
-/// Download one HTTP(S) resource to a new destination without overwriting existing files.
-/// The `.nova-part` file is kept on transfer failure for diagnosis; it is never reported as complete.
+/// Downloads one HTTP(S) resource into a temporary file in the destination directory.
+/// The final name is published atomically without replacing an existing file.
 pub async fn download_to_path(
     input_url: &str,
     destination: impl AsRef<Path>,
@@ -52,36 +50,41 @@ pub async fn download_to_path(
     let url = validate_download_url(input_url)?;
     let destination = destination.as_ref().to_path_buf();
     let parent = destination.parent().ok_or(DownloadError::MissingParent)?;
+
     if tokio::fs::try_exists(&destination).await? {
         return Err(DownloadError::DestinationExists(destination));
     }
 
-    let mut part_name = destination.file_name().unwrap_or_default().to_os_string();
-    part_name.push(".nova-part");
-    let part_path = parent.join(part_name);
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-        .await
-        .map_err(|error| if error.kind() == std::io::ErrorKind::AlreadyExists {
-            DownloadError::TemporaryFileExists(part_path.clone())
-        } else { DownloadError::Io(error) })?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let (file, temporary_path) = temporary.into_parts();
+    let mut output = tokio::fs::File::from_std(file);
 
     let result = async {
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                match validate_download_url(attempt.url().as_str()) {
+                    Ok(_) => attempt.follow(),
+                    Err(_) => attempt.stop(),
+                }
+            }))
             .build()?;
+
         let response = client.get(url).send().await?;
-        let final_url = response.url().clone();
+        let final_url: &Url = response.url();
         validate_download_url(final_url.as_str())
             .map_err(|error| DownloadError::InvalidRedirect(error.to_string()))?;
+
         if !response.status().is_success() {
             return Err(DownloadError::HttpStatus(response.status()));
         }
+
         let total_bytes = response.content_length();
         let mut received_bytes = 0_u64;
         let mut stream = response.bytes_stream();
+
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             output.write_all(&chunk).await?;
@@ -90,24 +93,35 @@ pub async fn download_to_path(
                 let _ = sender.send(DownloadProgress { received_bytes, total_bytes });
             }
         }
+
         output.flush().await?;
         output.sync_all().await?;
+
         if let Some(expected) = total_bytes {
             if received_bytes != expected {
                 return Err(DownloadError::LengthMismatch);
             }
         }
-        Ok(DownloadSummary { destination: destination.clone(), received_bytes, total_bytes })
+
+        Ok(DownloadSummary {
+            destination: destination.clone(),
+            received_bytes,
+            total_bytes,
+        })
     }.await;
 
     drop(output);
+
     match result {
         Ok(summary) => {
-            // Hard-link publication is atomic and fails rather than replacing an existing destination.
-            tokio::fs::hard_link(&part_path, &destination).await?;
-            tokio::fs::remove_file(&part_path).await?;
+            temporary_path.persist_noclobber(&destination)
+                .map_err(|error| DownloadError::Io(error.error))?;
             Ok(summary)
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            // TempPath removes the incomplete file on drop.
+            drop(temporary_path);
+            Err(error)
+        }
     }
 }

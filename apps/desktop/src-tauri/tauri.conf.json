@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NOVA Download Manager",
+  "version": "0.1.0",
+  "identifier": "com.nova.downloadmanager",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NOVA Download Manager",
+        "width": 1180,
+        "height": 820,
+        "minWidth": 760,
+        "minHeight": 650,
+        "resizable": true
+      }
+    ],
+    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' asset: https://asset.localhost data:; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Cross-platform download manager",
+    "longDescription": "Local-first download manager for Windows, Linux and macOS."
+  },
+  "plugins": {
+    "dialog": { "all": true }
+  }
+}
