@@ -1,0 +1,216 @@
+use std::{path::{Path, PathBuf}, time::Duration};
+
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{fs, io::{AsyncSeekExt, AsyncWriteExt}, sync::mpsc::UnboundedSender};
+use tokio_util::sync::CancellationToken;
+
+use crate::validate_download_url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeProgress {
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub resumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSummary {
+    pub destination: PathBuf,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub resumed: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum ResumeError {
+    #[error(transparent)]
+    Url(#[from] crate::UrlPolicyError),
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("destination has no parent directory")]
+    MissingParent,
+    #[error("destination already exists: {0}")]
+    DestinationExists(PathBuf),
+    #[error("download was cancelled; partial data was retained")]
+    Cancelled,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("server returned unsuccessful status: {0}")]
+    HttpStatus(reqwest::StatusCode),
+    #[error("redirect target violates URL policy: {0}")]
+    InvalidRedirect(String),
+    #[error("server returned an invalid Content-Range for the requested offset")]
+    InvalidContentRange,
+    #[error("server validator changed; partial data was discarded")]
+    ValidatorChanged,
+    #[error("received byte count did not match the expected length")]
+    LengthMismatch,
+    #[error("resume metadata is invalid; partial data was discarded")]
+    InvalidMetadata,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ResumeMetadata {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total_bytes: Option<u64>,
+}
+
+fn sidecar_paths(destination: &Path) -> Result<(PathBuf, PathBuf), ResumeError> {
+    let parent = destination.parent().ok_or(ResumeError::MissingParent)?;
+    let name = destination.file_name().and_then(|v| v.to_str()).unwrap_or("download");
+    Ok((parent.join(format!(".{name}.nova-part")), parent.join(format!(".{name}.nova-meta"))))
+}
+
+fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?, if total == "*" { None } else { total.parse().ok()? }))
+}
+
+/// Resumable single-stream download. A partial file is retained on cancellation.
+/// Resume is attempted only with a saved strong ETag or Last-Modified validator.
+/// A server that ignores Range (200) safely restarts from byte zero.
+pub async fn download_resumable(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<ResumeProgress>>,
+    cancellation: CancellationToken,
+) -> Result<ResumeSummary, ResumeError> {
+    let url = validate_download_url(input_url)?;
+    let destination = destination.as_ref().to_path_buf();
+    if fs::try_exists(&destination).await? {
+        return Err(ResumeError::DestinationExists(destination));
+    }
+    let (part_path, metadata_path) = sidecar_paths(&destination)?;
+    let mut metadata: Option<ResumeMetadata> = if fs::try_exists(&metadata_path).await? {
+        match fs::read(&metadata_path).await.ok()
+            .and_then(|bytes| serde_json::from_slice::<ResumeMetadata>(&bytes).ok()) {
+            Some(value) if value.url == input_url && (value.etag.is_some() || value.last_modified.is_some()) => Some(value),
+            _ => {
+                let _ = fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&metadata_path).await;
+                None
+            }
+        }
+    } else { None };
+
+    let mut offset = if metadata.is_some() && fs::try_exists(&part_path).await? {
+        fs::metadata(&part_path).await?.len()
+    } else {
+        metadata = None;
+        let _ = fs::remove_file(&part_path).await;
+        0
+    };
+    if offset == 0 { metadata = None; }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(0))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 { return attempt.error("too many redirects"); }
+            match validate_download_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(_) => attempt.stop(),
+            }
+        }))
+        .build()?;
+
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(RANGE, format!("bytes={offset}-"));
+        if let Some(tag) = metadata.as_ref().and_then(|m| m.etag.as_ref()) {
+            request = request.header(IF_RANGE, tag);
+        } else if let Some(modified) = metadata.as_ref().and_then(|m| m.last_modified.as_ref()) {
+            request = request.header(IF_RANGE, modified);
+        }
+    }
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+        result = request.send() => result?,
+    };
+    validate_download_url(response.url().as_str())
+        .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut resumed = false;
+    let total_bytes;
+    if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let range = header_text(&headers, CONTENT_RANGE).and_then(|v| parse_content_range(&v))
+            .ok_or(ResumeError::InvalidContentRange)?;
+        if range.0 != offset || range.1 < range.0 {
+            return Err(ResumeError::InvalidContentRange);
+        }
+        let old = metadata.as_ref().ok_or(ResumeError::InvalidMetadata)?;
+        let new_etag = header_text(&headers, ETAG);
+        let new_modified = header_text(&headers, LAST_MODIFIED);
+        if old.etag.as_ref().is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
+            || old.last_modified.as_ref().is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v)) {
+            let _ = fs::remove_file(&part_path).await;
+            let _ = fs::remove_file(&metadata_path).await;
+            return Err(ResumeError::ValidatorChanged);
+        }
+        total_bytes = range.2.or(old.total_bytes);
+        resumed = true;
+    } else if status.is_success() {
+        // Range was ignored or the server changed representation: never append a full 200 body.
+        offset = 0;
+        total_bytes = response.content_length();
+        metadata = None;
+    } else {
+        return Err(ResumeError::HttpStatus(status));
+    }
+
+    let new_metadata = ResumeMetadata {
+        url: input_url.to_owned(),
+        etag: header_text(&headers, ETAG).or_else(|| metadata.as_ref().and_then(|m| m.etag.clone())),
+        last_modified: header_text(&headers, LAST_MODIFIED).or_else(|| metadata.as_ref().and_then(|m| m.last_modified.clone())),
+        total_bytes,
+    };
+    let serialized = serde_json::to_vec(&new_metadata).map_err(|_| ResumeError::InvalidMetadata)?;
+    fs::write(&metadata_path, serialized).await?;
+
+    let mut output = fs::OpenOptions::new().create(true).write(true).open(&part_path).await?;
+    if offset == 0 { output.set_len(0).await?; } else { output.seek(std::io::SeekFrom::End(0)).await?; }
+    let mut received = offset;
+    let mut stream = response.bytes_stream();
+    loop {
+        let next = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = next else { break };
+        let chunk = chunk?;
+        tokio::select! {
+            _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+            result = output.write_all(&chunk) => result?,
+        }
+        received = received.saturating_add(chunk.len() as u64);
+        if let Some(tx) = &progress {
+            let _ = tx.send(ResumeProgress { received_bytes: received, total_bytes, resumed });
+        }
+    }
+    output.flush().await?;
+    output.sync_all().await?;
+    drop(output);
+
+    if let Some(expected) = total_bytes {
+        if received != expected { return Err(ResumeError::LengthMismatch); }
+    }
+    if fs::try_exists(&destination).await? {
+        return Err(ResumeError::DestinationExists(destination));
+    }
+    fs::rename(&part_path, &destination).await?;
+    let _ = fs::remove_file(&metadata_path).await;
+    Ok(ResumeSummary { destination, received_bytes: received, total_bytes, resumed })
+}
