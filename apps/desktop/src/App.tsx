@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban, RefreshCw } from "lucide-react";
+import { Activity, ArrowDownToLine, CheckCircle2, Download, FolderOpen, Gauge, Link2, ShieldCheck, Trash2, XCircle, Ban, RefreshCw, RotateCcw } from "lucide-react";
 
 type Progress = { task_id: string; received_bytes: number; total_bytes: number | null; resumed: boolean };
 type StateUpdate = { task_id: string; state: Task["state"] };
@@ -85,6 +85,15 @@ export default function App() {
     }
   }
 
+  async function retryFreshTask(task: Task) {
+    setNotice("Discarding partial data…");
+    try {
+      await invoke("discard_partial", { taskId: task.id });
+      setNotice("Partial data discarded. Restarting from scratch…");
+      await resumeTask(task);
+    } catch (error) { setNotice(String(error)); }
+  }
+
   async function cancelTask(id: string) {
     try { await invoke("cancel_download", { taskId: id }); setNotice("Cancellation requested…"); }
     catch (error) { setNotice(String(error)); }
@@ -122,7 +131,7 @@ export default function App() {
       <section className="list-panel">
         <div className="list-head"><div><h3>Recent downloads</h3><p>Your current transfer activity</p></div><span className="count">{tasks.length} ITEMS</span></div>
         {tasks.length === 0 ? <div className="empty"><div className="empty-icon"><FolderOpen size={25}/></div><b>No downloads yet</b><span>Your downloads will appear here once you add a link.</span></div> :
-          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div>{task.state === "running" && <button className="icon-button" title="Cancel download" onClick={() => cancelTask(task.id)}><Ban size={16}/></button>}{["cancelled", "interrupted", "failed"].includes(task.state) && <button className="icon-button" title="Resume download" onClick={() => resumeTask(task)}><RefreshCw size={16}/></button>}{task.state !== "running" && <button className="icon-button" title="Remove from history" onClick={() => removeTask(task.id)}><Trash2 size={16}/></button>}</article>)}</div>}
+          <div className="task-list">{tasks.map(task => <article className="task" key={task.id}><div className="file-icon"><Download size={18}/></div><div className="task-main"><div className="task-name">{filenameFromUrl(task.url)}</div><div className="task-path">{task.destination}</div><div className="progress"><i style={{width: task.total ? `${Math.min(100, task.received / task.total * 100)}%` : task.state === "completed" ? "100%" : "4%"}}/></div><small>{formatBytes(task.received)}{task.total ? ` / ${formatBytes(task.total)}` : ""}</small>{task.error && <small className="error">{task.error}</small>}</div><div className={`state ${task.state}`}>{task.state === "completed" ? <CheckCircle2 size={15}/> : task.state === "failed" ? <XCircle size={15}/> : <Activity size={15}/>} {task.state}</div>{task.state === "running" && <button className="icon-button" title="Cancel download" onClick={() => cancelTask(task.id)}><Ban size={16}/></button>}{["cancelled", "interrupted", "failed"].includes(task.state) && <button className="icon-button" title="Resume download" onClick={() => resumeTask(task)}><RefreshCw size={16}/></button>}{["cancelled", "interrupted", "failed"].includes(task.state) && <button className="icon-button" title="Retry from scratch (discard partial data)" onClick={() => retryFreshTask(task)}><RotateCcw size={16}/></button>}{task.state !== "running" && <button className="icon-button" title="Remove from history" onClick={() => removeTask(task.id)}><Trash2 size={16}/></button>}</article>)}</div>}
       </section>
       <footer><span>NOVA DOWNLOAD MANAGER <b>0.1.0</b></span><span>{notice}</span></footer>
     </section>

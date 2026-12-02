@@ -1,5 +1,13 @@
 [workspace]
 members = ["core"]
+# The Tauri desktop backend is intentionally NOT a workspace member: building
+# it needs Linux system libraries (GTK3, webkit2gtk, appindicator) that are
+# not present on every dev machine. It is verified explicitly by CI
+# (see .github/workflows/rust.yml) and by `cargo check --manifest-path
+# apps/desktop/src-tauri/Cargo.toml` where those libraries are installed.
+# Keeping it excluded here also keeps `cargo test --workspace` (the core)
+# runnable on machines without the Tauri system dependencies.
+exclude = ["apps/desktop/src-tauri"]
 resolver = "2"
 
 [workspace.package]
@@ -10,11 +18,13 @@ rust-version = "1.78"
 
 [workspace.dependencies]
 futures-util = "0.3"
+fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 tempfile = "3"

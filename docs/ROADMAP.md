@@ -1,6 +1,14 @@
 # Roadmap
 
-## Implementation status (source only; not build-verified)
+## Implementation status (M1 baseline remediation, 2026-12-02)
+
+M1 verified on the connected laptop (branch `m1-baseline-remediation`):
+Rust `cargo fmt` / `cargo test --workspace` (43 tests) / `cargo clippy -D warnings`
+all pass; desktop frontend `npm run build` passes; Android
+`./gradlew :app:testDebugUnitTest :app:assembleDebug` passes (11 unit tests).
+The Tauri backend cannot be type-checked on that laptop (missing GTK system
+libraries — see below); its `cargo check` runs in CI instead. CI has not run
+on the branch yet — opening the PR triggers it.
 
 ### Implemented in the repository
 - Rust URL policy and typed errors.
@@ -10,8 +18,33 @@
 - Desktop Tauri/React shell, SQLite history, three concurrent transfer slots, queued/running state events, cancellation and resume controls.
 - Android Compose shell, Android DownloadManager integration, share intent, notification permission request, cancel and retry actions, and root-indicator wording that does not claim verified root access.
 
+### Implemented in M1 (branch `m1-baseline-remediation`, 2026-12-02)
+- CI covers the Rust core (fmt/test/clippy), the Tauri backend (fmt/check/clippy
+  via `--manifest-path` after installing its system dependencies), the desktop
+  frontend (`npm ci` + build), and Android (unit tests + debug APK). The Tauri
+  backend is excluded from the Cargo workspace — it cannot be built on machines
+  without the GTK system libraries, and making it a workspace member broke
+  `cargo test --workspace` there.
+- SSRF policy with explicit public-address ranges, a policy DNS resolver as the
+  client's only address source (no DNS-rebinding gap), redirect re-validation,
+  and no auth/cookie headers across origins. Integration tests cover IPv4/IPv6,
+  localhost, private, link-local, public hostnames, redirects and resolution
+  failures.
+- Resume correctness: HTTP 416 handling (complete partial finalizes, anything
+  else restarts from byte zero), 206 validation (incl. missing Content-Length),
+  invalid-sidecar discard, and a desktop "retry fresh" action.
+- Transfer-size policy (opt-in cap, no arbitrary default) and free-space
+  preflight + periodic checks, on both the resumable and one-shot paths.
+- Stable versioned resume identity (SHA-256, `v1-` prefix) replacing
+  `DefaultHasher`; bounded idle timeout on both paths; the retry loop no
+  longer contains an `unreachable!`.
+- Android filename sanitization on the add and retry paths, with unit tests
+  proving a crafted URL cannot escape the app-private destination directory.
+
 ### Still required before release
-- Automated Rust unit/integration tests and all platform builds.
+- Automated Rust unit/integration tests and all platform builds. (M1: Rust +
+  Android verified on the laptop; Tauri backend check and full CI runs are
+  still pending on the PR.)
 - Range probe and multi-connection segmented downloads.
 - Desktop pause control, per-task queue priorities, bandwidth limits and scheduler.
 - Android SAF destination picker, durable app-level history, advanced permission/background capability matrix, and shared Rust engine integration.
@@ -24,14 +57,14 @@ No item is release-complete until its relevant build/test evidence is recorded.
 ## Phase 0 — Foundation
 - [x] Repository initialized.
 - [ ] Product and architecture documentation committed.
-- [ ] Rust workspace and CI baseline.
+- [x] Rust workspace and CI baseline. (M1: workflows cover core + Tauri + frontend + Android; CI run pending on the PR.)
 - [ ] Threat model and test protocol.
 
 ## Phase 1 — Rust core MVP
-- [ ] URL validation and typed errors.
-- [ ] Single-stream HTTP download.
-- [ ] Progress, cancellation and safe temporary-file publication.
-- [ ] Unit tests and local HTTP integration fixtures.
+- [x] URL validation and typed errors.
+- [x] Single-stream HTTP download.
+- [x] Progress, cancellation and safe temporary-file publication.
+- [x] Unit tests and local HTTP integration fixtures. (M1: 43 Rust tests — 20 unit + 23 integration; run on the laptop, CI pending on the PR.)
 
 ## Phase 2 — Desktop MVP
 - [ ] Tauri 2 shell and React/TypeScript UI.

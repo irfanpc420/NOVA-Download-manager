@@ -42,7 +42,12 @@
 - Root integration is optional, isolated and disabled unless user explicitly grants it.
 
 ### Persistence
-- SQLite stores task metadata, state, destination URI/path, validators, byte counts and timestamps.
+- SQLite stores task metadata, state, destination URI/path, byte counts and timestamps.
+- Resume validators (strong ETag / Last-Modified) and the total size live in a `.nova-meta`
+  sidecar file next to the `.nova-part` partial download — NOT in SQLite. (An earlier
+  version of this document claimed validators were stored in SQLite; that was wrong.
+  The sidecar is keyed by a versioned SHA-256 digest of the URL, see
+  `core/src/resume.rs::sidecar_key`.)
 - Temporary file contents remain on the selected local storage.
 - Database schema changes use explicit migrations.
 - Secrets and signed URLs must not be copied into logs or crash reports.
