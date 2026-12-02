@@ -6,7 +6,8 @@ use tokio::{io::AsyncWriteExt, sync::mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::validate_download_url;
+use crate::net::{build_client, TransferOptions};
+use crate::url_policy::validate_download_url_with_policy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -52,6 +53,23 @@ pub async fn download_to_path(
     download_to_path_cancellable(input_url, destination, progress, CancellationToken::new()).await
 }
 
+/// Same as [`download_to_path`] with explicit transfer options.
+pub async fn download_to_path_with_options(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<DownloadProgress>>,
+    options: TransferOptions,
+) -> Result<DownloadSummary, DownloadError> {
+    download_to_path_cancellable_with_options(
+        input_url,
+        destination,
+        progress,
+        CancellationToken::new(),
+        options,
+    )
+    .await
+}
+
 /// Downloads into a temporary file. Cancellation discards the incomplete temporary file;
 /// resumable pause is deliberately a separate feature requiring validator-backed range requests.
 pub async fn download_to_path_cancellable(
@@ -60,7 +78,24 @@ pub async fn download_to_path_cancellable(
     progress: Option<UnboundedSender<DownloadProgress>>,
     cancellation: CancellationToken,
 ) -> Result<DownloadSummary, DownloadError> {
-    let url = validate_download_url(input_url)?;
+    download_to_path_cancellable_with_options(
+        input_url,
+        destination,
+        progress,
+        cancellation,
+        TransferOptions::default(),
+    )
+    .await
+}
+
+pub async fn download_to_path_cancellable_with_options(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<DownloadProgress>>,
+    cancellation: CancellationToken,
+    options: TransferOptions,
+) -> Result<DownloadSummary, DownloadError> {
+    let url = validate_download_url_with_policy(input_url, options.allow_loopback)?;
     let destination = destination.as_ref().to_path_buf();
     let parent = destination.parent().ok_or(DownloadError::MissingParent)?;
 
@@ -73,25 +108,27 @@ pub async fn download_to_path_cancellable(
     let mut output = tokio::fs::File::from_std(file);
 
     let result = async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many redirects");
-                }
-                match validate_download_url(attempt.url().as_str()) {
-                    Ok(_) => attempt.follow(),
-                    Err(_) => attempt.stop(),
-                }
-            }))
-            .build()?;
+        let client = build_client(&options)?;
 
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
             response = client.get(url).send() => response?,
         };
         let final_url: &Url = response.url();
-        validate_download_url(final_url.as_str())
+        validate_download_url_with_policy(final_url.as_str(), options.allow_loopback)
             .map_err(|error| DownloadError::InvalidRedirect(error.to_string()))?;
+
+        if response.status().is_redirection() {
+            // A redirect response only reaches this point when the redirect
+            // policy refused to follow it, i.e. the target violated the URL
+            // policy. Valid redirects are always followed by the policy.
+            let target = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("<unknown target>");
+            return Err(DownloadError::InvalidRedirect(target.to_owned()));
+        }
 
         if !response.status().is_success() {
             return Err(DownloadError::HttpStatus(response.status()));

@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -16,7 +16,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::validate_download_url;
+use crate::net::{build_client, TransferOptions};
+use crate::url_policy::validate_download_url_with_policy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeProgress {
@@ -153,13 +154,34 @@ pub async fn download_with_retry(
     cancellation: CancellationToken,
     policy: RetryPolicy,
 ) -> Result<ResumeSummary, ResumeError> {
+    download_with_retry_with_options(
+        input_url,
+        destination,
+        progress,
+        cancellation,
+        policy,
+        TransferOptions::default(),
+    )
+    .await
+}
+
+/// Same as [`download_with_retry`] with explicit transfer options.
+pub async fn download_with_retry_with_options(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<ResumeProgress>>,
+    cancellation: CancellationToken,
+    policy: RetryPolicy,
+    options: TransferOptions,
+) -> Result<ResumeSummary, ResumeError> {
     let attempts = policy.max_attempts.max(1);
     for attempt in 1..=attempts {
-        match download_resumable(
+        match download_resumable_with_options(
             input_url,
             destination.as_ref(),
             progress.clone(),
             cancellation.clone(),
+            options,
         )
         .await
         {
@@ -190,7 +212,25 @@ pub async fn download_resumable(
     progress: Option<UnboundedSender<ResumeProgress>>,
     cancellation: CancellationToken,
 ) -> Result<ResumeSummary, ResumeError> {
-    let url = validate_download_url(input_url)?;
+    download_resumable_with_options(
+        input_url,
+        destination,
+        progress,
+        cancellation,
+        TransferOptions::default(),
+    )
+    .await
+}
+
+/// Same as [`download_resumable`] with explicit transfer options.
+pub async fn download_resumable_with_options(
+    input_url: &str,
+    destination: impl AsRef<Path>,
+    progress: Option<UnboundedSender<ResumeProgress>>,
+    cancellation: CancellationToken,
+    options: TransferOptions,
+) -> Result<ResumeSummary, ResumeError> {
+    let url = validate_download_url_with_policy(input_url, options.allow_loopback)?;
     let destination = destination.as_ref().to_path_buf();
     if fs::try_exists(&destination).await? {
         return Err(ResumeError::DestinationExists(destination));
@@ -229,19 +269,7 @@ pub async fn download_resumable(
         metadata = None;
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(0))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many redirects");
-            }
-            match validate_download_url(attempt.url().as_str()) {
-                Ok(_) => attempt.follow(),
-                Err(_) => attempt.stop(),
-            }
-        }))
-        .build()?;
+    let client = build_client(&options)?;
 
     let mut request = client.get(url);
     if offset > 0 {
@@ -256,7 +284,7 @@ pub async fn download_resumable(
         _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
         result = request.send() => result?,
     };
-    validate_download_url(response.url().as_str())
+    validate_download_url_with_policy(response.url().as_str(), options.allow_loopback)
         .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
 
     let status = response.status();
@@ -299,6 +327,12 @@ pub async fn download_resumable(
         offset = 0;
         total_bytes = response.content_length();
         metadata = None;
+    } else if status.is_redirection() {
+        // A redirect response only reaches this point when the redirect policy
+        // refused to follow it, i.e. the target violated the URL policy.
+        // Valid redirects are always followed by the policy.
+        let target = header_text(&headers, LOCATION).unwrap_or_else(|| "<unknown target>".into());
+        return Err(ResumeError::InvalidRedirect(target));
     } else {
         return Err(ResumeError::HttpStatus(status));
     }

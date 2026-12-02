@@ -1,15 +1,17 @@
 //! Platform-independent download primitives for NOVA Download Manager.
 
 mod download;
+mod net;
 mod resume;
 mod url_policy;
 
 pub use download::{
-    download_to_path, download_to_path_cancellable, DownloadError, DownloadProgress,
-    DownloadSummary,
+    download_to_path, download_to_path_cancellable, download_to_path_cancellable_with_options,
+    download_to_path_with_options, DownloadError, DownloadProgress, DownloadSummary,
 };
+pub use net::TransferOptions;
 pub use resume::{
-    download_resumable, download_with_retry, ResumeError, ResumeProgress, ResumeSummary,
-    RetryPolicy,
+    download_resumable, download_resumable_with_options, download_with_retry,
+    download_with_retry_with_options, ResumeError, ResumeProgress, ResumeSummary, RetryPolicy,
 };
-pub use url_policy::{validate_download_url, UrlPolicyError};
+pub use url_policy::{is_public_ip, validate_download_url, UrlPolicyError};
