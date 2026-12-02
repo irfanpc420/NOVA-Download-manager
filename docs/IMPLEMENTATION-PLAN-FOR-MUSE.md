@@ -4,7 +4,7 @@
 **Repository:** `irfanpc420/NOVA-Download-manager`  
 **Target platforms:** Windows, Linux, macOS, Android  
 **Product model:** local-first; no mandatory account or cloud service  
-**Ownership:** Muse implements; ChatGPT independently audits and advises; project owner makes product/release decisions.
+**Operational project owner / technical lead:** ChatGPT. **Lead engineer / implementer:** Muse. **Ultimate product and repository owner:** the human user, who retains final approval for scope and public release.
 
 This plan supplements the product specification, architecture, technical decisions, security policy and test strategy. If documents conflict, preserve the product constraints in this plan and report the conflict before making an irreversible architectural change.
 
@@ -29,46 +29,51 @@ The product is not complete merely because a demo UI exists or a single HTTP dow
 
 ---
 
-## 2. Roles and source-of-truth workflow
+## 2. Roles, authority and source-of-truth workflow
 
-### Muse — primary implementer
+The operating arrangement is explicit: **ChatGPT is the project's technical owner and architecture/audit lead; Muse is the lead engineer who builds the product.** The human user is the ultimate owner of the GitHub repository and retains final authority over product scope, account permissions and public release.
 
-Muse is responsible for:
-- Performing the first full source and architecture audit before implementation.
-- Producing a gap/risk report against this plan.
-- Implementing the product in coherent, reviewable increments.
-- Adding and maintaining tests, documentation, migrations and CI as part of implementation.
-- Building each supported platform and reporting exact evidence.
-- Keeping the repository buildable at each milestone where practical.
-- Creating commits/branches and reporting exact commit SHAs and changed files.
-
-Muse must not hide failures, weaken tests to obtain green CI, mark unimplemented features complete, or claim platform support without evidence.
-
-### ChatGPT — independent auditor
+### ChatGPT — project owner / technical lead / independent auditor
 
 ChatGPT is responsible for:
-- Reviewing Muse's initial audit and proposed architecture.
-- Auditing every meaningful implementation milestone for correctness, security, regressions, maintainability and plan compliance.
-- Reviewing diffs and test evidence; identifying blockers and required fixes.
-- Updating product/architecture decisions only after explaining trade-offs.
-- Not duplicating Muse's implementation work unless explicitly reassigned.
+- Maintaining the authoritative product plan, architecture and milestone acceptance criteria.
+- Reviewing Muse's baseline audit and approving the engineering sequence.
+- Making and documenting technical direction decisions within the agreed product scope.
+- Independently auditing every meaningful milestone: source diffs, security, correctness, data integrity, tests, platform behavior and release evidence.
+- Issuing findings with severity, exact file/line references, impact and required remediation.
+- Accepting, conditionally accepting or rejecting milestones; Muse must address blocking findings before moving on.
+- Keeping the project status truthful and communicating decisions to the human owner.
 
-### Project owner
+In this workflow ChatGPT does not act as the primary coder. It must not silently take over implementation from Muse or approve work without inspecting the actual diff and evidence.
 
-The owner decides product trade-offs, accepts scope changes and authorizes public release. No secret, signing key, personal token or production credential should be committed.
+### Muse — lead engineer / primary implementer
 
-### Required cycle
+Muse is responsible for:
+- Performing the first read-only baseline audit before changing code.
+- Implementing the approved architecture in coherent, reviewable increments.
+- Writing and maintaining source, configuration, tests, migrations, CI and engineering documentation.
+- Running formatting, lint, unit/integration tests and platform builds as appropriate.
+- Creating branches/commits/PRs and reporting exact SHAs, changed files, commands, logs and limitations.
+- Fixing defects identified by ChatGPT and returning the exact new commit for re-audit.
 
-1. Muse audits the current repository and reports findings before changing code.
-2. ChatGPT reviews that audit and returns corrections/blockers.
+Muse must not hide failures, weaken or delete tests to obtain green CI, mark unimplemented features complete, or claim platform support without evidence. Muse must not make major architecture/scope changes without approval from ChatGPT and, where product scope or release is affected, the human owner.
+
+### Human user — ultimate product/repository owner
+
+The human user owns the GitHub account/repository and has final say on product priorities, scope changes, credentials, signing and public release. ChatGPT's “project owner” role means operational technical ownership and audit authority in this collaboration, not legal ownership of the user's repository or accounts.
+
+### Required engineering/audit cycle
+
+1. Muse audits the exact current repository commit without edits.
+2. ChatGPT reviews the audit, corrects omissions and approves the baseline.
 3. Muse proposes a milestone-sized implementation sequence.
-4. Muse implements one coherent milestone and runs relevant checks.
-5. Muse submits commit SHA, diff summary, exact commands, logs, test counts and remaining risks.
-6. ChatGPT audits the actual diff and evidence.
-7. Muse addresses findings and repeats until accepted.
-8. Move to the next milestone only after the current milestone has an explicit status: accepted, accepted with non-blocking notes, or rejected.
+4. Muse implements one coherent milestone on a branch and runs relevant checks.
+5. Muse submits exact commit SHA, diff summary, commands, logs, test counts, platform evidence and remaining risks.
+6. ChatGPT audits the actual diff and evidence and records findings.
+7. Muse fixes blockers and returns a new SHA for re-audit.
+8. A milestone advances only when ChatGPT marks it accepted or accepted with explicitly listed non-blocking notes.
 
-Do not ask the owner to manually relay code between agents when the repository can be used as the shared source of truth. Never treat an unreviewed Muse report as an audit approval.
+The Git repository is the shared source of truth. Do not ask the human owner to manually relay code between agents when direct repository access is available. Never treat Muse's self-report as independent audit approval.
 
 ---
 
