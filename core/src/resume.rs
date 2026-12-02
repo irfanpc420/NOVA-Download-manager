@@ -116,6 +116,88 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     ))
 }
 
+/// Parse `Content-Range: bytes */N` from a 416 (Range Not Satisfiable)
+/// response, returning the server's total size N.
+fn parse_unsatisfied_range(value: &str) -> Option<u64> {
+    value.strip_prefix("bytes */")?.parse().ok()
+}
+
+/// Outcome of handling a 416 response to a resume request.
+enum Range416 {
+    /// The partial file was already complete; it was finalized.
+    Finalized(ResumeSummary),
+    /// Invalid partial state was discarded; the caller must restart from
+    /// byte zero.
+    Restart,
+}
+
+/// Handle a 416 (Range Not Satisfiable) response to a resume request.
+///
+/// A 416 means the saved offset is past the end of the server's current
+/// representation. If the partial file is already exactly complete (its
+/// length equals the total the server reports) and the server does not
+/// contradict our saved validators, the download is finalized directly —
+/// this is the crash-recovery case (all bytes arrived, finalization never
+/// ran). Otherwise the invalid partial state is discarded so the next
+/// attempt restarts cleanly from byte zero instead of wedging on 416
+/// forever.
+async fn handle_416(
+    headers: &HeaderMap,
+    metadata: &Option<ResumeMetadata>,
+    part_path: &Path,
+    metadata_path: &Path,
+    destination: &Path,
+) -> Result<Range416, ResumeError> {
+    let total = header_text(headers, CONTENT_RANGE).and_then(|v| parse_unsatisfied_range(&v));
+    let part_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
+    if total.is_some_and(|n| n == part_len) && part_len > 0 {
+        let new_etag = header_text(headers, ETAG);
+        let new_modified = header_text(headers, LAST_MODIFIED);
+        let contradicted = metadata.as_ref().is_some_and(|old| {
+            old.etag
+                .as_ref()
+                .is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
+                || old
+                    .last_modified
+                    .as_ref()
+                    .is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v))
+        });
+        if !contradicted {
+            if fs::try_exists(destination).await? {
+                return Err(ResumeError::DestinationExists(destination.to_path_buf()));
+            }
+            fs::hard_link(part_path, destination).await?;
+            fs::remove_file(part_path).await?;
+            let _ = fs::remove_file(metadata_path).await;
+            return Ok(Range416::Finalized(ResumeSummary {
+                destination: destination.to_path_buf(),
+                received_bytes: part_len,
+                total_bytes: total,
+                resumed: true,
+            }));
+        }
+    }
+    let _ = fs::remove_file(part_path).await;
+    let _ = fs::remove_file(metadata_path).await;
+    Ok(Range416::Restart)
+}
+
+/// Remove the resume sidecar files (`.nova-part` / `.nova-meta`) for a
+/// download, so the next attempt starts cleanly from byte zero. Used by the
+/// desktop UI/API ("retry fresh") and when a history row is removed. This
+/// never touches the destination file itself: sidecars only exist for
+/// incomplete transfers (they are removed when a download finalizes), so a
+/// completed user file is never deleted by this function.
+pub async fn discard_resume_state(
+    destination: impl AsRef<Path>,
+    input_url: &str,
+) -> Result<(), ResumeError> {
+    let (part_path, metadata_path) = sidecar_paths(destination.as_ref(), input_url)?;
+    let _ = fs::remove_file(&part_path).await;
+    let _ = fs::remove_file(&metadata_path).await;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
@@ -271,28 +353,47 @@ pub async fn download_resumable_with_options(
 
     let client = build_client(&options)?;
 
-    let mut request = client.get(url);
-    if offset > 0 {
-        request = request.header(RANGE, format!("bytes={offset}-"));
-        if let Some(tag) = metadata.as_ref().and_then(|m| m.etag.as_ref()) {
-            request = request.header(IF_RANGE, tag);
-        } else if let Some(modified) = metadata.as_ref().and_then(|m| m.last_modified.as_ref()) {
-            request = request.header(IF_RANGE, modified);
-        }
-    }
-    let response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
-        result = request.send() => result?,
-    };
-    validate_download_url_with_policy(response.url().as_str(), options.allow_loopback)
-        .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
-
-    let status = response.status();
-    let response_length = response.content_length();
-    let headers = response.headers().clone();
+    // The request/response round may run twice: a 416 (Range Not
+    // Satisfiable) discards invalid partial state and restarts from byte
+    // zero, and a 416 for an already-complete partial finalizes it directly.
+    // Any other status is handled once.
+    let mut response;
+    let mut headers;
     let mut resumed = false;
     let total_bytes;
-    if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+    let mut expected_range_bytes: Option<u64> = None;
+    loop {
+        let mut request = client.get(url.clone());
+        if offset > 0 {
+            request = request.header(RANGE, format!("bytes={offset}-"));
+            if let Some(tag) = metadata.as_ref().and_then(|m| m.etag.as_ref()) {
+                request = request.header(IF_RANGE, tag);
+            } else if let Some(modified) = metadata.as_ref().and_then(|m| m.last_modified.as_ref())
+            {
+                request = request.header(IF_RANGE, modified);
+            }
+        }
+        response = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
+            result = request.send() => result?,
+        };
+        validate_download_url_with_policy(response.url().as_str(), options.allow_loopback)
+            .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
+
+        let status = response.status();
+        headers = response.headers().clone();
+        if offset > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            match handle_416(&headers, &metadata, &part_path, &metadata_path, &destination).await?
+            {
+                Range416::Finalized(summary) => return Ok(summary),
+                Range416::Restart => {
+                    offset = 0;
+                    metadata = None;
+                    continue;
+                }
+            }
+        }
+        if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
         let range = header_text(&headers, CONTENT_RANGE)
             .and_then(|v| parse_content_range(&v))
             .ok_or(ResumeError::InvalidContentRange)?;
@@ -320,13 +421,27 @@ pub async fn download_resumable_with_options(
                 return Err(ResumeError::InvalidContentRange);
             }
         }
+        // Expected body length for this response: prefer Content-Length, but
+        // a 206 without Content-Length is still verifiable from the
+        // Content-Range itself (end - start + 1). If both are present and
+        // disagree, the response is malformed.
+        let range_len = range.1 - range.0 + 1;
+        match response.content_length() {
+            Some(len) if len != range_len => {
+                return Err(ResumeError::InvalidContentRange);
+            }
+            Some(len) => expected_range_bytes = Some(len),
+            None => expected_range_bytes = Some(range_len),
+        }
         total_bytes = range.2.or(old.total_bytes);
         resumed = true;
+        break;
     } else if status == reqwest::StatusCode::OK {
         // Range was ignored or the server changed representation: never append a full 200 body.
         offset = 0;
         total_bytes = response.content_length();
         metadata = None;
+        break;
     } else if status.is_redirection() {
         // A redirect response only reaches this point when the redirect policy
         // refused to follow it, i.e. the target violated the URL policy.
@@ -335,6 +450,7 @@ pub async fn download_resumable_with_options(
         return Err(ResumeError::InvalidRedirect(target));
     } else {
         return Err(ResumeError::HttpStatus(status));
+    }
     }
 
     let new_metadata = ResumeMetadata {
@@ -401,9 +517,10 @@ pub async fn download_resumable_with_options(
         }
     }
     if resumed {
-        let expected_range_bytes = response_length.ok_or(ResumeError::InvalidContentRange)?;
-        if received.saturating_sub(offset) != expected_range_bytes {
-            return Err(ResumeError::LengthMismatch);
+        if let Some(expected) = expected_range_bytes {
+            if received.saturating_sub(offset) != expected {
+                return Err(ResumeError::LengthMismatch);
+            }
         }
     }
     if fs::try_exists(&destination).await? {

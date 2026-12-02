@@ -89,6 +89,28 @@ pub fn list(app: &AppHandle) -> Result<Vec<DownloadRecord>, String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn get(app: &AppHandle, id: &str) -> Result<DownloadRecord, String> {
+    let db = connection(app)?;
+    db.query_row(
+        "SELECT id,url,destination,state,received_bytes,total_bytes,error,created_at
+         FROM downloads WHERE id=?1",
+        [id],
+        |row| {
+            Ok(DownloadRecord {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                destination: row.get(2)?,
+                state: row.get(3)?,
+                received_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                total_bytes: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                error: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
     connection(app)?
         .execute("DELETE FROM downloads WHERE id=?1", [id])

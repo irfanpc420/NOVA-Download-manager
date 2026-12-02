@@ -32,6 +32,11 @@ pub struct Response {
     /// When true, no Content-Length header is sent and the body ends when
     /// the connection closes (for missing-Content-Length tests).
     pub omit_content_length: bool,
+    /// When set, the body is sent as these (chunk, delay-before-chunk) pairs
+    /// instead of a single write, with Content-Length equal to the total.
+    /// Used to seed partial downloads: send the first chunk, stall, and let
+    /// the test cancel before the rest arrives.
+    pub chunks: Option<Vec<(Vec<u8>, Duration)>>,
 }
 
 impl Response {
@@ -42,6 +47,7 @@ impl Response {
             body: body.into(),
             delay: Duration::ZERO,
             omit_content_length: false,
+            chunks: None,
         }
     }
 
@@ -57,6 +63,11 @@ impl Response {
 
     pub fn without_content_length(mut self) -> Self {
         self.omit_content_length = true;
+        self
+    }
+
+    pub fn chunked(mut self, chunks: Vec<(Vec<u8>, Duration)>) -> Self {
+        self.chunks = Some(chunks);
         self
     }
 }
@@ -170,6 +181,10 @@ where
     if !response.delay.is_zero() {
         tokio::time::sleep(response.delay).await;
     }
+    let total_len = match &response.chunks {
+        Some(chunks) => chunks.iter().map(|(c, _)| c.len()).sum(),
+        None => response.body.len(),
+    };
     let mut out = format!(
         "HTTP/1.1 {} {}\r\n",
         response.status,
@@ -179,11 +194,24 @@ where
         out.push_str(&format!("{name}: {value}\r\n"));
     }
     if !response.omit_content_length {
-        out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        out.push_str(&format!("Content-Length: {total_len}\r\n"));
     }
     out.push_str("Connection: close\r\n\r\n");
     socket.write_all(out.as_bytes()).await?;
-    socket.write_all(&response.body).await?;
+    match response.chunks {
+        Some(chunks) => {
+            for (chunk, delay) in chunks {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                socket.write_all(&chunk).await?;
+                socket.flush().await?;
+            }
+        }
+        None => {
+            socket.write_all(&response.body).await?;
+        }
+    }
     socket.flush().await?;
     socket.shutdown().await?;
     Ok(())

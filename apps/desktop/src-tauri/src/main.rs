@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use nova_download_core::{download_with_retry, ResumeProgress, RetryPolicy};
+use nova_download_core::{discard_resume_state, download_with_retry, ResumeProgress, RetryPolicy};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Semaphore;
@@ -55,8 +55,29 @@ async fn list_downloads(app: AppHandle) -> Result<Vec<store::DownloadRecord>, St
 }
 
 #[tauri::command]
-fn delete_download(app: AppHandle, task_id: String) -> Result<(), String> {
-    store::delete(&app, &task_id)
+async fn delete_download(app: AppHandle, task_id: String) -> Result<(), String> {
+    // Removing a history row also drops any partial data for that transfer,
+    // so a later download of the same URL starts cleanly instead of
+    // resuming (or wedging on) stale sidecars. The completed file is never
+    // touched: sidecars only exist while a transfer is incomplete.
+    let record = store::get(&app, &task_id).ok();
+    store::delete(&app, &task_id)?;
+    if let Some(record) = record {
+        let _ = discard_resume_state(&record.destination, &record.url).await;
+    }
+    Ok(())
+}
+
+/// Drop the partial data of a transfer without removing its history row, so
+/// the next start downloads from byte zero ("retry fresh"). The completed
+/// file is never touched (see `discard_resume_state`).
+#[tauri::command]
+async fn discard_partial(app: AppHandle, task_id: String) -> Result<(), String> {
+    let record = store::get(&app, &task_id)?;
+    discard_resume_state(&record.destination, &record.url)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -234,6 +255,7 @@ fn main() {
             start_download,
             list_downloads,
             delete_download,
+            discard_partial,
             cancel_download
         ])
         .run(tauri::generate_context!())
