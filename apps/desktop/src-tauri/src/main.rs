@@ -2,7 +2,12 @@
 
 mod store;
 
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nova_download_core::{download_with_retry, ResumeProgress, RetryPolicy};
 use serde::Serialize;
@@ -17,7 +22,10 @@ struct DownloadTasks {
 
 impl Default for DownloadTasks {
     fn default() -> Self {
-        Self { active: Mutex::new(HashMap::new()), slots: Arc::new(Semaphore::new(3)) }
+        Self {
+            active: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(3)),
+        }
     }
 }
 
@@ -53,9 +61,15 @@ fn delete_download(app: AppHandle, task_id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn cancel_download(tasks: State<'_, DownloadTasks>, task_id: String) -> Result<(), String> {
-    let guard = tasks.active.lock().map_err(|_| "download task lock is poisoned".to_string())?;
+    let guard = tasks
+        .active
+        .lock()
+        .map_err(|_| "download task lock is poisoned".to_string())?;
     match guard.get(&task_id) {
-        Some(token) => { token.cancel(); Ok(()) }
+        Some(token) => {
+            token.cancel();
+            Ok(())
+        }
         None => Err("download is not active".to_string()),
     }
 }
@@ -71,7 +85,10 @@ async fn start_download(
     let cancellation = CancellationToken::new();
     let slots = tasks.slots.clone();
     {
-        let mut guard = tasks.active.lock().map_err(|_| "download task lock is poisoned".to_string())?;
+        let mut guard = tasks
+            .active
+            .lock()
+            .map_err(|_| "download task lock is poisoned".to_string())?;
         if guard.contains_key(&task_id) {
             return Err("download task is already active".to_string());
         }
@@ -79,11 +96,19 @@ async fn start_download(
     }
 
     if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "queued", 0, None, None) {
-        if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
+        if let Ok(mut guard) = tasks.active.lock() {
+            guard.remove(&task_id);
+        }
         return Err(error);
     }
 
-    let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: "queued".into() });
+    let _ = app.emit(
+        "download-state",
+        StateEvent {
+            task_id: task_id.clone(),
+            state: "queued".into(),
+        },
+    );
     let permit = tokio::select! {
         _ = cancellation.cancelled() => {
             if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
@@ -93,12 +118,21 @@ async fn start_download(
         }
         permit = slots.acquire_owned() => permit.map_err(|_| "download queue is unavailable".to_string())?,
     };
-    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None) {
+    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None)
+    {
         drop(permit);
-        if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
+        if let Ok(mut guard) = tasks.active.lock() {
+            guard.remove(&task_id);
+        }
         return Err(error);
     }
-    let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: "running".into() });
+    let _ = app.emit(
+        "download-state",
+        StateEvent {
+            task_id: task_id.clone(),
+            state: "running".into(),
+        },
+    );
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ResumeProgress>();
     let app_for_events = app.clone();
@@ -110,41 +144,82 @@ async fn start_download(
         let mut last_persist = tokio::time::Instant::now();
         while let Some(progress) = receiver.recv().await {
             if last_persist.elapsed() >= Duration::from_millis(750) {
-                let _ = store::upsert(&app_for_events, &id_for_events, &url_for_events,
-                    &destination_for_events, "running", progress.received_bytes,
-                    progress.total_bytes, None);
+                let _ = store::upsert(
+                    &app_for_events,
+                    &id_for_events,
+                    &url_for_events,
+                    &destination_for_events,
+                    "running",
+                    progress.received_bytes,
+                    progress.total_bytes,
+                    None,
+                );
                 last_persist = tokio::time::Instant::now();
             }
-            let _ = app_for_events.emit("download-progress", ProgressEvent {
-                task_id: id_for_events.clone(),
-                received_bytes: progress.received_bytes,
-                total_bytes: progress.total_bytes,
-                resumed: progress.resumed,
-            });
+            let _ = app_for_events.emit(
+                "download-progress",
+                ProgressEvent {
+                    task_id: id_for_events.clone(),
+                    received_bytes: progress.received_bytes,
+                    total_bytes: progress.total_bytes,
+                    resumed: progress.resumed,
+                },
+            );
         }
     });
 
     let result = download_with_retry(
-        &url, PathBuf::from(&destination), Some(sender), cancellation, RetryPolicy::default(),
-    ).await;
+        &url,
+        PathBuf::from(&destination),
+        Some(sender),
+        cancellation,
+        RetryPolicy::default(),
+    )
+    .await;
     let _ = event_task.await;
     drop(permit);
-    if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
+    if let Ok(mut guard) = tasks.active.lock() {
+        guard.remove(&task_id);
+    }
 
     match result {
         Ok(summary) => {
-            store::upsert(&app, &task_id, &url, &destination, "completed",
-                summary.received_bytes, summary.total_bytes, None)?;
-            let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: "completed".into() });
+            store::upsert(
+                &app,
+                &task_id,
+                &url,
+                &destination,
+                "completed",
+                summary.received_bytes,
+                summary.total_bytes,
+                None,
+            )?;
+            let _ = app.emit(
+                "download-state",
+                StateEvent {
+                    task_id: task_id.clone(),
+                    state: "completed".into(),
+                },
+            );
             Ok(DownloadResult {
                 received_bytes: summary.received_bytes,
                 total_bytes: summary.total_bytes,
             })
         }
         Err(error) => {
-            let state = if matches!(&error, nova_download_core::ResumeError::Cancelled) { "cancelled" } else { "failed" };
+            let state = if matches!(&error, nova_download_core::ResumeError::Cancelled) {
+                "cancelled"
+            } else {
+                "failed"
+            };
             let message = error.to_string();
-            let _ = app.emit("download-state", StateEvent { task_id: task_id.clone(), state: state.into() });
+            let _ = app.emit(
+                "download-state",
+                StateEvent {
+                    task_id: task_id.clone(),
+                    state: state.into(),
+                },
+            );
             let _ = store::set_state(&app, &task_id, state, Some(&message));
             Err(message)
         }
@@ -155,7 +230,12 @@ fn main() {
     tauri::Builder::default()
         .manage(DownloadTasks::default())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![start_download, list_downloads, delete_download, cancel_download])
+        .invoke_handler(tauri::generate_handler![
+            start_download,
+            list_downloads,
+            delete_download,
+            cancel_download
+        ])
         .run(tauri::generate_context!())
         .expect("error while running NOVA Download Manager");
 }

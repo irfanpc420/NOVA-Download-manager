@@ -114,7 +114,10 @@ pub async fn download_to_path_cancellable(
             }
             received_bytes = received_bytes.saturating_add(chunk.len() as u64);
             if let Some(sender) = &progress {
-                let _ = sender.send(DownloadProgress { received_bytes, total_bytes });
+                let _ = sender.send(DownloadProgress {
+                    received_bytes,
+                    total_bytes,
+                });
             }
         }
 
@@ -132,13 +135,15 @@ pub async fn download_to_path_cancellable(
             received_bytes,
             total_bytes,
         })
-    }.await;
+    }
+    .await;
 
     drop(output);
 
     match result {
         Ok(summary) => {
-            temporary_path.persist_noclobber(&destination)
+            temporary_path
+                .persist_noclobber(&destination)
                 .map_err(|error| DownloadError::Io(error.error))?;
             Ok(summary)
         }

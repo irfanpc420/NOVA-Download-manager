@@ -1,11 +1,19 @@
-use std::{hash::{Hash, Hasher}, path::{Path, PathBuf}, time::Duration};
 use std::collections::hash_map::DefaultHasher;
+use std::{
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{fs, io::{AsyncSeekExt, AsyncWriteExt}, sync::mpsc::UnboundedSender};
+use tokio::{
+    fs,
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::mpsc::UnboundedSender,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::validate_download_url;
@@ -63,15 +71,24 @@ struct ResumeMetadata {
 
 fn sidecar_paths(destination: &Path, input_url: &str) -> Result<(PathBuf, PathBuf), ResumeError> {
     let parent = destination.parent().ok_or(ResumeError::MissingParent)?;
-    let name = destination.file_name().and_then(|v| v.to_str()).unwrap_or("download");
+    let name = destination
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("download");
     let mut hasher = DefaultHasher::new();
     input_url.hash(&mut hasher);
     let key = format!("{:016x}", hasher.finish());
-    Ok((parent.join(format!(".{name}.{key}.nova-part")), parent.join(format!(".{name}.{key}.nova-meta"))))
+    Ok((
+        parent.join(format!(".{name}.{key}.nova-part")),
+        parent.join(format!(".{name}.{key}.nova-meta")),
+    ))
 }
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
 }
 
 fn strong_etag(value: Option<String>) -> Option<String> {
@@ -84,8 +101,18 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let (start, end) = range.split_once('-')?;
     let start: u64 = start.parse().ok()?;
     let end: u64 = end.parse().ok()?;
-    if end < start { return None; }
-    Some((start, end, if total == "*" { None } else { Some(total.parse().ok()?) }))
+    if end < start {
+        return None;
+    }
+    Some((
+        start,
+        end,
+        if total == "*" {
+            None
+        } else {
+            Some(total.parse().ok()?)
+        },
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +124,11 @@ pub struct RetryPolicy {
 
 impl Default for RetryPolicy {
     fn default() -> Self {
-        Self { max_attempts: 3, initial_delay: Duration::from_secs(1), max_delay: Duration::from_secs(20) }
+        Self {
+            max_attempts: 3,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(20),
+        }
     }
 }
 
@@ -124,11 +155,21 @@ pub async fn download_with_retry(
 ) -> Result<ResumeSummary, ResumeError> {
     let attempts = policy.max_attempts.max(1);
     for attempt in 1..=attempts {
-        match download_resumable(input_url, destination.as_ref(), progress.clone(), cancellation.clone()).await {
+        match download_resumable(
+            input_url,
+            destination.as_ref(),
+            progress.clone(),
+            cancellation.clone(),
+        )
+        .await
+        {
             Ok(summary) => return Ok(summary),
             Err(error) if attempt < attempts && is_retryable(&error) => {
                 let multiplier = 1_u32 << attempt.saturating_sub(1).min(10);
-                let delay = policy.initial_delay.saturating_mul(multiplier).min(policy.max_delay);
+                let delay = policy
+                    .initial_delay
+                    .saturating_mul(multiplier)
+                    .min(policy.max_delay);
                 tokio::select! {
                     _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
                     _ = tokio::time::sleep(delay) => {},
@@ -156,16 +197,26 @@ pub async fn download_resumable(
     }
     let (part_path, metadata_path) = sidecar_paths(&destination, input_url)?;
     let mut metadata: Option<ResumeMetadata> = if fs::try_exists(&metadata_path).await? {
-        match fs::read(&metadata_path).await.ok()
-            .and_then(|bytes| serde_json::from_slice::<ResumeMetadata>(&bytes).ok()) {
-            Some(value) if value.url == input_url && (value.etag.is_some() || value.last_modified.is_some()) => Some(value),
+        match fs::read(&metadata_path)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ResumeMetadata>(&bytes).ok())
+        {
+            Some(value)
+                if value.url == input_url
+                    && (value.etag.is_some() || value.last_modified.is_some()) =>
+            {
+                Some(value)
+            }
             _ => {
                 let _ = fs::remove_file(&part_path).await;
                 let _ = fs::remove_file(&metadata_path).await;
                 None
             }
         }
-    } else { None };
+    } else {
+        None
+    };
 
     let mut offset = if metadata.is_some() && fs::try_exists(&part_path).await? {
         fs::metadata(&part_path).await?.len()
@@ -174,13 +225,17 @@ pub async fn download_resumable(
         let _ = fs::remove_file(&part_path).await;
         0
     };
-    if offset == 0 { metadata = None; }
+    if offset == 0 {
+        metadata = None;
+    }
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(0))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 { return attempt.error("too many redirects"); }
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
             match validate_download_url(attempt.url().as_str()) {
                 Ok(_) => attempt.follow(),
                 Err(_) => attempt.stop(),
@@ -210,7 +265,8 @@ pub async fn download_resumable(
     let mut resumed = false;
     let total_bytes;
     if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let range = header_text(&headers, CONTENT_RANGE).and_then(|v| parse_content_range(&v))
+        let range = header_text(&headers, CONTENT_RANGE)
+            .and_then(|v| parse_content_range(&v))
             .ok_or(ResumeError::InvalidContentRange)?;
         if range.0 != offset || range.1 < range.0 {
             return Err(ResumeError::InvalidContentRange);
@@ -218,14 +274,23 @@ pub async fn download_resumable(
         let old = metadata.as_ref().ok_or(ResumeError::InvalidMetadata)?;
         let new_etag = header_text(&headers, ETAG);
         let new_modified = header_text(&headers, LAST_MODIFIED);
-        if old.etag.as_ref().is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
-            || old.last_modified.as_ref().is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v)) {
+        if old
+            .etag
+            .as_ref()
+            .is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
+            || old
+                .last_modified
+                .as_ref()
+                .is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v))
+        {
             let _ = fs::remove_file(&part_path).await;
             let _ = fs::remove_file(&metadata_path).await;
             return Err(ResumeError::ValidatorChanged);
         }
         if let Some(total) = range.2 {
-            if range.1.checked_add(1) != Some(total) { return Err(ResumeError::InvalidContentRange); }
+            if range.1.checked_add(1) != Some(total) {
+                return Err(ResumeError::InvalidContentRange);
+            }
         }
         total_bytes = range.2.or(old.total_bytes);
         resumed = true;
@@ -240,15 +305,30 @@ pub async fn download_resumable(
 
     let new_metadata = ResumeMetadata {
         url: input_url.to_owned(),
-        etag: strong_etag(header_text(&headers, ETAG)).or_else(|| metadata.as_ref().and_then(|m| m.etag.clone())),
-        last_modified: header_text(&headers, LAST_MODIFIED).or_else(|| metadata.as_ref().and_then(|m| m.last_modified.clone())),
+        etag: strong_etag(header_text(&headers, ETAG))
+            .or_else(|| metadata.as_ref().and_then(|m| m.etag.clone())),
+        last_modified: header_text(&headers, LAST_MODIFIED)
+            .or_else(|| metadata.as_ref().and_then(|m| m.last_modified.clone())),
         total_bytes,
     };
     let serialized = serde_json::to_vec(&new_metadata).map_err(|_| ResumeError::InvalidMetadata)?;
     fs::write(&metadata_path, serialized).await?;
 
-    let mut output = fs::OpenOptions::new().create(true).write(true).open(&part_path).await?;
-    if offset == 0 { output.set_len(0).await?; } else { output.seek(std::io::SeekFrom::End(0)).await?; }
+    // Open without truncating: a fresh download is truncated explicitly with
+    // set_len(0) below, while a resume must keep the existing partial bytes
+    // and seek to the end. `.truncate(false)` states that intent so clippy's
+    // suspicious-open-options lint stays quiet without changing behavior.
+    let mut output = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&part_path)
+        .await?;
+    if offset == 0 {
+        output.set_len(0).await?;
+    } else {
+        output.seek(std::io::SeekFrom::End(0)).await?;
+    }
     let mut received = offset;
     let mut stream = response.bytes_stream();
     loop {
@@ -270,7 +350,11 @@ pub async fn download_resumable(
         output.write_all(&chunk).await?;
         received = received.saturating_add(chunk.len() as u64);
         if let Some(tx) = &progress {
-            let _ = tx.send(ResumeProgress { received_bytes: received, total_bytes, resumed });
+            let _ = tx.send(ResumeProgress {
+                received_bytes: received,
+                total_bytes,
+                resumed,
+            });
         }
     }
     output.flush().await?;
@@ -278,11 +362,15 @@ pub async fn download_resumable(
     drop(output);
 
     if let Some(expected) = total_bytes {
-        if received != expected { return Err(ResumeError::LengthMismatch); }
+        if received != expected {
+            return Err(ResumeError::LengthMismatch);
+        }
     }
     if resumed {
         let expected_range_bytes = response_length.ok_or(ResumeError::InvalidContentRange)?;
-        if received.saturating_sub(offset) != expected_range_bytes { return Err(ResumeError::LengthMismatch); }
+        if received.saturating_sub(offset) != expected_range_bytes {
+            return Err(ResumeError::LengthMismatch);
+        }
     }
     if fs::try_exists(&destination).await? {
         return Err(ResumeError::DestinationExists(destination));
@@ -291,7 +379,12 @@ pub async fn download_resumable(
     fs::hard_link(&part_path, &destination).await?;
     fs::remove_file(&part_path).await?;
     let _ = fs::remove_file(&metadata_path).await;
-    Ok(ResumeSummary { destination, received_bytes: received, total_bytes, resumed })
+    Ok(ResumeSummary {
+        destination,
+        received_bytes: received,
+        total_bytes,
+        resumed,
+    })
 }
 
 #[cfg(test)]
@@ -300,8 +393,14 @@ mod tests {
 
     #[test]
     fn parses_valid_content_ranges() {
-        assert_eq!(parse_content_range("bytes 100-199/500"), Some((100, 199, Some(500))));
-        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(
+            parse_content_range("bytes 100-199/500"),
+            Some((100, 199, Some(500)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 100-199/*"),
+            Some((100, 199, None))
+        );
     }
 
     #[test]
@@ -314,6 +413,9 @@ mod tests {
     #[test]
     fn weak_etags_are_not_resume_validators() {
         assert_eq!(strong_etag(Some("W/\"weak\"".into())), None);
-        assert_eq!(strong_etag(Some("\"strong\"".into())), Some("\"strong\"".into()));
+        assert_eq!(
+            strong_etag(Some("\"strong\"".into())),
+            Some("\"strong\"".into())
+        );
     }
 }

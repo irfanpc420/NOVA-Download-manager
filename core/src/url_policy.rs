@@ -16,9 +16,10 @@ pub enum UrlPolicyError {
 /// Parse and validate a user-supplied download URL.
 /// Redirect targets must be passed through this policy again by the HTTP layer.
 pub fn validate_download_url(input: &str) -> Result<Url, UrlPolicyError> {
-    let parsed = Url::parse(input).map_err(|error| UrlPolicyError::InvalidUrl(error.to_string()))?;
+    let parsed =
+        Url::parse(input).map_err(|error| UrlPolicyError::InvalidUrl(error.to_string()))?;
     match parsed.scheme() {
-        "http" | "https" => {},
+        "http" | "https" => {}
         _ => return Err(UrlPolicyError::UnsupportedScheme),
     }
     if parsed.host_str().is_none() {
@@ -42,17 +43,29 @@ mod tests {
 
     #[test]
     fn rejects_non_http_schemes() {
-        assert_eq!(validate_download_url("file:///etc/passwd"), Err(UrlPolicyError::UnsupportedScheme));
-        assert_eq!(validate_download_url("ftp://example.com/file"), Err(UrlPolicyError::UnsupportedScheme));
+        assert_eq!(
+            validate_download_url("file:///etc/passwd"),
+            Err(UrlPolicyError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_download_url("ftp://example.com/file"),
+            Err(UrlPolicyError::UnsupportedScheme)
+        );
     }
 
     #[test]
     fn rejects_embedded_credentials() {
-        assert_eq!(validate_download_url("https://user:secret@example.com/file"), Err(UrlPolicyError::EmbeddedCredentials));
+        assert_eq!(
+            validate_download_url("https://user:secret@example.com/file"),
+            Err(UrlPolicyError::EmbeddedCredentials)
+        );
     }
 
     #[test]
     fn rejects_malformed_input() {
-        assert!(matches!(validate_download_url("not a URL"), Err(UrlPolicyError::InvalidUrl(_))));
+        assert!(matches!(
+            validate_download_url("not a URL"),
+            Err(UrlPolicyError::InvalidUrl(_))
+        ));
     }
 }

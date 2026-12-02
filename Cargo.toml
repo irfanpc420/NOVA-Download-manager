@@ -1,5 +1,13 @@
 [workspace]
 members = ["core"]
+# The Tauri desktop backend is intentionally NOT a workspace member: building
+# it needs Linux system libraries (GTK3, webkit2gtk, appindicator) that are
+# not present on every dev machine. It is verified explicitly by CI
+# (see .github/workflows/rust.yml) and by `cargo check --manifest-path
+# apps/desktop/src-tauri/Cargo.toml` where those libraries are installed.
+# Keeping it excluded here also keeps `cargo test --workspace` (the core)
+# runnable on machines without the Tauri system dependencies.
+exclude = ["apps/desktop/src-tauri"]
 resolver = "2"
 
 [workspace.package]
