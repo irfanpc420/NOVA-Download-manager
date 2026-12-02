@@ -116,7 +116,18 @@ async fn start_download(
         guard.insert(task_id.clone(), cancellation.clone());
     }
 
-    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "queued", 0, None, None) {
+    if let Err(error) = store::upsert(
+        &app,
+        &store::DownloadRecord::new(
+            task_id.clone(),
+            url.clone(),
+            destination.clone(),
+            "queued".into(),
+            0,
+            None,
+            None,
+        ),
+    ) {
         if let Ok(mut guard) = tasks.active.lock() {
             guard.remove(&task_id);
         }
@@ -133,14 +144,35 @@ async fn start_download(
     let permit = tokio::select! {
         _ = cancellation.cancelled() => {
             if let Ok(mut guard) = tasks.active.lock() { guard.remove(&task_id); }
-            let _ = store::upsert(&app, &task_id, &url, &destination, "cancelled", 0, None, Some("Cancelled while waiting in queue"));
+            let _ = store::upsert(
+                &app,
+                &store::DownloadRecord::new(
+                    task_id.clone(),
+                    url.clone(),
+                    destination.clone(),
+                    "cancelled".into(),
+                    0,
+                    None,
+                    Some("Cancelled while waiting in queue".into()),
+                ),
+            );
             let _ = app.emit("download-state", StateEvent { task_id, state: "cancelled".into() });
             return Err("download was cancelled while queued".into());
         }
         permit = slots.acquire_owned() => permit.map_err(|_| "download queue is unavailable".to_string())?,
     };
-    if let Err(error) = store::upsert(&app, &task_id, &url, &destination, "running", 0, None, None)
-    {
+    if let Err(error) = store::upsert(
+        &app,
+        &store::DownloadRecord::new(
+            task_id.clone(),
+            url.clone(),
+            destination.clone(),
+            "running".into(),
+            0,
+            None,
+            None,
+        ),
+    ) {
         drop(permit);
         if let Ok(mut guard) = tasks.active.lock() {
             guard.remove(&task_id);
@@ -167,13 +199,15 @@ async fn start_download(
             if last_persist.elapsed() >= Duration::from_millis(750) {
                 let _ = store::upsert(
                     &app_for_events,
-                    &id_for_events,
-                    &url_for_events,
-                    &destination_for_events,
-                    "running",
-                    progress.received_bytes,
-                    progress.total_bytes,
-                    None,
+                    &store::DownloadRecord::new(
+                        id_for_events.clone(),
+                        url_for_events.clone(),
+                        destination_for_events.clone(),
+                        "running".into(),
+                        progress.received_bytes,
+                        progress.total_bytes,
+                        None,
+                    ),
                 );
                 last_persist = tokio::time::Instant::now();
             }
@@ -207,13 +241,15 @@ async fn start_download(
         Ok(summary) => {
             store::upsert(
                 &app,
-                &task_id,
-                &url,
-                &destination,
-                "completed",
-                summary.received_bytes,
-                summary.total_bytes,
-                None,
+                &store::DownloadRecord::new(
+                    task_id.clone(),
+                    url.clone(),
+                    destination.clone(),
+                    "completed".into(),
+                    summary.received_bytes,
+                    summary.total_bytes,
+                    None,
+                ),
             )?;
             let _ = app.emit(
                 "download-state",

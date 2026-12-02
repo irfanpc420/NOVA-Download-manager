@@ -37,16 +37,33 @@ fn connection(app: &AppHandle) -> Result<Connection, String> {
     Ok(db)
 }
 
-pub fn upsert(
-    app: &AppHandle,
-    id: &str,
-    url: &str,
-    destination: &str,
-    state: &str,
-    received: u64,
-    total: Option<u64>,
-    error: Option<&str>,
-) -> Result<(), String> {
+impl DownloadRecord {
+    /// A record to insert/update in history. `created_at` is always the
+    /// database default on write, so it stays empty here and is only filled
+    /// when a row is read back.
+    pub fn new(
+        id: String,
+        url: String,
+        destination: String,
+        state: String,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            url,
+            destination,
+            state,
+            received_bytes,
+            total_bytes,
+            error,
+            created_at: String::new(),
+        }
+    }
+}
+
+pub fn upsert(app: &AppHandle, record: &DownloadRecord) -> Result<(), String> {
     let db = connection(app)?;
     db.execute(
         "INSERT INTO downloads (id,url,destination,state,received_bytes,total_bytes,error)
@@ -54,8 +71,17 @@ pub fn upsert(
          ON CONFLICT(id) DO UPDATE SET
            url=excluded.url, destination=excluded.destination, state=excluded.state,
            received_bytes=excluded.received_bytes, total_bytes=excluded.total_bytes, error=excluded.error",
-        params![id, url, destination, state, received as i64, total.map(|v| v as i64), error],
-    ).map_err(|e| e.to_string())?;
+        params![
+            record.id,
+            record.url,
+            record.destination,
+            record.state,
+            record.received_bytes as i64,
+            record.total_bytes.map(|v| v as i64),
+            record.error
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
