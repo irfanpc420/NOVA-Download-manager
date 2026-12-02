@@ -32,5 +32,11 @@ jobs:
           echo "sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Make the Gradle wrapper executable
+        # The wrapper must be +x in the repo, but API snapshot-pushes create
+        # files mode 100644, so the bit can be lost on push — restore it here
+        # rather than failing with "./gradlew: Permission denied" (exit 126).
+        run: chmod +x ./gradlew
+        working-directory: apps/android
       - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
         working-directory: apps/android
