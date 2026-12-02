@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -47,6 +48,8 @@ pub enum DownloadError {
     TransferTooLarge { limit: u64, total: Option<u64> },
     #[error("not enough free space: {needed} bytes needed, {available} bytes available")]
     InsufficientSpace { needed: u64, available: u64 },
+    #[error("no data received for {0:?}; the transfer stalled")]
+    IdleTimeout(Duration),
 }
 
 impl From<crate::limits::LimitsError> for DownloadError {
@@ -128,7 +131,11 @@ pub async fn download_to_path_cancellable_with_options(
 
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
-            response = client.get(url).send() => response?,
+            result = tokio::time::timeout(options.idle_timeout, client.get(url).send()) => match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(DownloadError::IdleTimeout(options.idle_timeout)),
+            },
         };
         let final_url: &Url = response.url();
         validate_download_url_with_policy(final_url.as_str(), options.allow_loopback)
@@ -170,7 +177,10 @@ pub async fn download_to_path_cancellable_with_options(
         loop {
             let next = tokio::select! {
                 _ = cancellation.cancelled() => return Err(DownloadError::Cancelled),
-                chunk = stream.next() => chunk,
+                chunk = tokio::time::timeout(options.idle_timeout, stream.next()) => match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) => return Err(DownloadError::IdleTimeout(options.idle_timeout)),
+                },
             };
             let Some(chunk) = next else { break };
             let chunk = chunk?;

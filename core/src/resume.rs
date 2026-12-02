@@ -1,6 +1,4 @@
-use std::collections::hash_map::DefaultHasher;
 use std::{
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -8,6 +6,7 @@ use std::{
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     fs,
@@ -65,6 +64,8 @@ pub enum ResumeError {
     TransferTooLarge { limit: u64, total: Option<u64> },
     #[error("not enough free space: {needed} bytes needed, {available} bytes available")]
     InsufficientSpace { needed: u64, available: u64 },
+    #[error("no data received for {0:?}; the transfer stalled")]
+    IdleTimeout(Duration),
 }
 
 impl From<crate::limits::LimitsError> for ResumeError {
@@ -92,13 +93,70 @@ fn sidecar_paths(destination: &Path, input_url: &str) -> Result<(PathBuf, PathBu
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or("download");
-    let mut hasher = DefaultHasher::new();
-    input_url.hash(&mut hasher);
-    let key = format!("{:016x}", hasher.finish());
+    let key = sidecar_key(input_url);
     Ok((
         parent.join(format!(".{name}.{key}.nova-part")),
         parent.join(format!(".{name}.{key}.nova-meta")),
     ))
+}
+
+/// Stable, explicitly versioned identity for a download's resume sidecars.
+///
+/// The previous scheme used `std::collections::hash_map::DefaultHasher`,
+/// whose output is NOT guaranteed stable across Rust versions — a toolchain
+/// upgrade could silently orphan (or, worse, mix up) resume state. This
+/// scheme hashes the URL with SHA-256 and takes the first 8 bytes (16 hex
+/// chars); the `v1-` prefix versions the scheme so a future change can tell
+/// old sidecars apart from current ones. A collision only mixes up resume
+/// state for two URLs sharing a destination name — it cannot corrupt the
+/// file, because validators are still checked before any resume.
+///
+/// Migration: sidecars written by the DefaultHasher scheme have a bare
+/// 16-hex-char key (no `v1-` prefix). They are NOT readable under the new
+/// scheme — a download with an old partial simply starts from byte zero —
+/// and `remove_legacy_sidecars` deletes them on the next resumable attempt
+/// for the same destination name.
+fn sidecar_key(input_url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input_url.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("v1-{hex}")
+}
+
+/// Remove sidecars left by the pre-v1 identity scheme (DefaultHasher-based
+/// 16-hex keys) for this destination name. They are identifiable because
+/// the new scheme prefixes keys with `v1-`; a same-name download with a
+/// different URL keeps its own current sidecar, so only unprefixed 16-hex
+/// keys are removed. Legacy sidecars for other destination names are left
+/// alone — they are cleaned when a download targets that name.
+async fn remove_legacy_sidecars(destination: &Path) {
+    let Some(parent) = destination.parent() else {
+        return;
+    };
+    let Some(name) = destination.file_name().and_then(|v| v.to_str()) else {
+        return;
+    };
+    let Ok(mut entries) = fs::read_dir(parent).await else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(rest) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        for suffix in [".nova-part", ".nova-meta"] {
+            if let Some(key) = rest.strip_suffix(suffix) {
+                if key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let _ = fs::remove_file(entry.path()).await;
+                }
+            }
+        }
+    }
 }
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -234,6 +292,9 @@ impl Default for RetryPolicy {
 fn is_retryable(error: &ResumeError) -> bool {
     match error {
         ResumeError::Http(error) => error.is_timeout() || error.is_connect() || error.is_body(),
+        // A stalled transfer is transient: the partial data is retained, so
+        // the retry resumes from where it stopped instead of starting over.
+        ResumeError::IdleTimeout(_) => true,
         ResumeError::HttpStatus(status) => {
             *status == reqwest::StatusCode::REQUEST_TIMEOUT
                 || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -245,6 +306,8 @@ fn is_retryable(error: &ResumeError) -> bool {
 
 /// Retries transient network/server failures with bounded exponential backoff.
 /// Each attempt re-enters the validator-aware resume path; unsafe partial data is never appended.
+/// The loop always returns through the match arms below — there is no
+/// fall-through path, so no `unreachable!` is needed.
 pub async fn download_with_retry(
     input_url: &str,
     destination: impl AsRef<Path>,
@@ -273,7 +336,9 @@ pub async fn download_with_retry_with_options(
     options: TransferOptions,
 ) -> Result<ResumeSummary, ResumeError> {
     let attempts = policy.max_attempts.max(1);
-    for attempt in 1..=attempts {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
         match download_resumable_with_options(
             input_url,
             destination.as_ref(),
@@ -298,7 +363,6 @@ pub async fn download_with_retry_with_options(
             Err(error) => return Err(error),
         }
     }
-    unreachable!("max_attempts is normalized to at least one")
 }
 
 /// Resumable single-stream download. A partial file is retained on cancellation.
@@ -334,6 +398,10 @@ pub async fn download_resumable_with_options(
         return Err(ResumeError::DestinationExists(destination));
     }
     let (part_path, metadata_path) = sidecar_paths(&destination, input_url)?;
+    // Drop sidecars from the pre-v1 identity scheme (see `sidecar_key`).
+    // They are unusable under the new identity, and leaving them would
+    // strand dead files next to every resumed download.
+    remove_legacy_sidecars(&destination).await;
     let mut metadata: Option<ResumeMetadata> = if fs::try_exists(&metadata_path).await? {
         match fs::read(&metadata_path)
             .await
@@ -389,9 +457,17 @@ pub async fn download_resumable_with_options(
                 request = request.header(IF_RANGE, modified);
             }
         }
+        // The request must produce headers within the idle timeout: a server
+        // that accepts the connection and then never responds is a stall,
+        // not a slow download. The partial data is retained, so the retry
+        // resumes from where it stopped.
         response = tokio::select! {
             _ = cancellation.cancelled() => return Err(ResumeError::Cancelled),
-            result = request.send() => result?,
+            result = tokio::time::timeout(options.idle_timeout, request.send()) => match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(ResumeError::IdleTimeout(options.idle_timeout)),
+            },
         };
         validate_download_url_with_policy(response.url().as_str(), options.allow_loopback)
             .map_err(|e| ResumeError::InvalidRedirect(e.to_string()))?;
@@ -524,13 +600,23 @@ pub async fn download_resumable_with_options(
     let mut stream = response.bytes_stream();
     let mut next_space_check_at = offset.saturating_add(SPACE_CHECK_INTERVAL_BYTES);
     loop {
+        // No data for `idle_timeout` means the transfer stalled: fail
+        // instead of hanging forever. The partial file is flushed and kept,
+        // so a retry resumes instead of truncating valid partial data.
         let next = tokio::select! {
             _ = cancellation.cancelled() => {
                 output.flush().await?;
                 output.sync_all().await?;
                 return Err(ResumeError::Cancelled);
             },
-            chunk = stream.next() => chunk,
+            chunk = tokio::time::timeout(options.idle_timeout, stream.next()) => match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    output.flush().await?;
+                    output.sync_all().await?;
+                    return Err(ResumeError::IdleTimeout(options.idle_timeout));
+                }
+            },
         };
         let Some(chunk) = next else { break };
         let chunk = chunk?;
@@ -636,5 +722,63 @@ mod tests {
             strong_etag(Some("\"strong\"".into())),
             Some("\"strong\"".into())
         );
+    }
+
+    #[test]
+    fn sidecar_key_is_stable_and_versioned() {
+        let first = sidecar_key("https://example.com/a.bin");
+        assert_eq!(first, sidecar_key("https://example.com/a.bin"));
+        assert_ne!(first, sidecar_key("https://example.com/b.bin"));
+        assert!(
+            first.starts_with("v1-"),
+            "the key must carry its scheme version, got {first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_sidecars_are_removed_but_current_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file.bin");
+        // Legacy (DefaultHasher-era) sidecars: bare 16-hex key.
+        tokio::fs::write(
+            dir.path().join(".file.bin.0123456789abcdef.nova-part"),
+            b"x",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            dir.path().join(".file.bin.0123456789abcdef.nova-meta"),
+            b"{}",
+        )
+        .await
+        .unwrap();
+        // Current sidecar for this destination + URL.
+        let (part, meta) = sidecar_paths(&dest, "https://example.com/file.bin").unwrap();
+        tokio::fs::write(&part, b"y").await.unwrap();
+        tokio::fs::write(&meta, b"{}").await.unwrap();
+        // A legacy sidecar for a different destination name must survive.
+        tokio::fs::write(
+            dir.path().join(".other.bin.0123456789abcdef.nova-part"),
+            b"z",
+        )
+        .await
+        .unwrap();
+        // The destination file itself must survive.
+        tokio::fs::write(&dest, b"done").await.unwrap();
+        remove_legacy_sidecars(&dest).await;
+        assert!(!dir
+            .path()
+            .join(".file.bin.0123456789abcdef.nova-part")
+            .exists());
+        assert!(!dir
+            .path()
+            .join(".file.bin.0123456789abcdef.nova-meta")
+            .exists());
+        assert!(part.exists() && meta.exists());
+        assert!(dir
+            .path()
+            .join(".other.bin.0123456789abcdef.nova-part")
+            .exists());
+        assert!(dest.exists());
     }
 }
