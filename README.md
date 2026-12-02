@@ -35,7 +35,7 @@ Current Rust core uses a single HTTP stream. Resume uses Range + If-Range with a
 8. Hardening, packaging and release testing.
 
 ## Project roles
-ChatGPT maintains product decisions, source, tests, docs and commits. Muse is a test operator only: fetch an exact commit, build, run tests, install instructed builds and report commands/logs/results. Muse must not modify or commit source or documentation.
+Muse is the primary implementer. ChatGPT independently audits each milestone and reviews code, security and test evidence. The project owner approves product/release decisions. Follow `docs/IMPLEMENTATION-PLAN-FOR-MUSE.md`; Muse's first task is a no-edit baseline audit of the current main commit.
 
 ## Current limitations
 - Resume is single-stream; segmented/multi-connection transfer is not implemented.
@@ -53,5 +53,6 @@ Track implementation, formatting/lint, unit tests, integration tests, packaging,
 - [Roadmap](docs/ROADMAP.md)
 - [Security and privacy](docs/SECURITY-AND-PRIVACY.md)
 - [Test strategy](docs/TEST-STRATEGY.md)
-- [Muse tester protocol](docs/MUSE-TESTER-PROTOCOL.md)
+- [Master implementation plan for Muse](docs/IMPLEMENTATION-PLAN-FOR-MUSE.md)
+- [Muse implementation and audit workflow](docs/MUSE-TESTER-PROTOCOL.md)
 - [Contributing](CONTRIBUTING.md)
