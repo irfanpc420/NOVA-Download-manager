@@ -209,12 +209,16 @@ enum Range416 {
 ///
 /// A 416 means the saved offset is past the end of the server's current
 /// representation. If the partial file is already exactly complete (its
-/// length equals the total the server reports) and the server does not
-/// contradict our saved validators, the download is finalized directly —
-/// this is the crash-recovery case (all bytes arrived, finalization never
-/// ran). Otherwise the invalid partial state is discarded so the next
-/// attempt restarts cleanly from byte zero instead of wedging on 416
-/// forever.
+/// length equals the total the server reports) and every validator saved
+/// in the sidecar is present in the 416 response and equal to the saved
+/// value, the download is finalized directly — this is the crash-recovery
+/// case (all bytes arrived, finalization never ran). A stored validator
+/// that the response omits or contradicts is treated the same as a
+/// mismatch: the partial state is discarded so the next attempt restarts
+/// cleanly from byte zero instead of finalizing bytes the server may no
+/// longer serve. When no validators were ever stored (the server never
+/// sent any), the length check alone finalizes, preserving crash recovery
+/// for validator-less servers.
 async fn handle_416(
     headers: &HeaderMap,
     metadata: &Option<ResumeMetadata>,
@@ -227,16 +231,32 @@ async fn handle_416(
     if total.is_some_and(|n| n == part_len) && part_len > 0 {
         let new_etag = header_text(headers, ETAG);
         let new_modified = header_text(headers, LAST_MODIFIED);
-        let contradicted = metadata.as_ref().is_some_and(|old| {
-            old.etag
-                .as_ref()
-                .is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
-                || old
-                    .last_modified
-                    .as_ref()
-                    .is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v))
-        });
-        if !contradicted {
+        // Strict validator match: every validator stored in the sidecar
+        // must be present in the 416 response AND equal to the saved
+        // value before the partial may be finalized. A response that
+        // OMITS a stored validator proves nothing about the server's
+        // current representation — the resource may have been replaced by
+        // one that simply does not send that validator — so an omission
+        // is treated exactly like a mismatch: discard the partial and
+        // restart from byte zero. When no validators were ever stored
+        // (the server never sent any), there is nothing to match
+        // against and the length check alone finalizes; this preserves
+        // crash recovery for validator-less servers.
+        let validators_match = match metadata.as_ref() {
+            None => true,
+            Some(old) => {
+                let etag_ok = match &old.etag {
+                    None => true,
+                    Some(saved) => new_etag.as_deref() == Some(saved.as_str()),
+                };
+                let modified_ok = match &old.last_modified {
+                    None => true,
+                    Some(saved) => new_modified.as_deref() == Some(saved.as_str()),
+                };
+                etag_ok && modified_ok
+            }
+        };
+        if validators_match {
             if fs::try_exists(destination).await? {
                 return Err(ResumeError::DestinationExists(destination.to_path_buf()));
             }
@@ -780,5 +800,104 @@ mod tests {
             .join(".other.bin.0123456789abcdef.nova-part")
             .exists());
         assert!(dest.exists());
+    }
+
+    /// Run `handle_416` against a part file of 16 bytes and a 416
+    /// response whose `Content-Range` total is 16, with the given
+    /// response validators. Returns the outcome and the temp dir (for
+    /// existence checks on the part/destination files).
+    async fn run_handle_416(
+        metadata: Option<ResumeMetadata>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> (Range416, tempfile::TempDir) {
+        const PART_LEN: u64 = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("file.bin.nova-part");
+        let metadata_path = dir.path().join("file.bin.nova-meta");
+        let destination = dir.path().join("file.bin");
+        tokio::fs::write(&part_path, vec![b'x'; PART_LEN as usize])
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_RANGE,
+            format!("bytes */{PART_LEN}").parse().unwrap(),
+        );
+        if let Some(tag) = etag {
+            headers.insert(ETAG, tag.parse().unwrap());
+        }
+        if let Some(modified) = last_modified {
+            headers.insert(LAST_MODIFIED, modified.parse().unwrap());
+        }
+        let outcome = handle_416(
+            &headers,
+            &metadata,
+            &part_path,
+            &metadata_path,
+            &destination,
+        )
+        .await
+        .unwrap();
+        (outcome, dir)
+    }
+
+    fn metadata_with(etag: Option<&str>, last_modified: Option<&str>) -> ResumeMetadata {
+        ResumeMetadata {
+            url: "http://127.0.0.1/file".to_string(),
+            etag: etag.map(str::to_owned),
+            last_modified: last_modified.map(str::to_owned),
+            total_bytes: Some(16),
+        }
+    }
+
+    const LM: &str = "Wed, 02 Dec 2026 00:00:00 GMT";
+
+    #[tokio::test]
+    async fn handle_416_finalizes_when_no_metadata_exists() {
+        let (outcome, dir) = run_handle_416(None, None, None).await;
+        let Range416::Finalized(summary) = outcome else {
+            panic!("with no stored validators the length check alone finalizes");
+        };
+        assert_eq!(summary.received_bytes, 16);
+        assert!(summary.resumed);
+        assert!(dir.path().join("file.bin").exists());
+        assert!(!dir.path().join("file.bin.nova-part").exists());
+    }
+
+    #[tokio::test]
+    async fn handle_416_finalizes_when_stored_metadata_has_no_validators() {
+        let (outcome, dir) = run_handle_416(Some(metadata_with(None, None)), None, None).await;
+        let Range416::Finalized(summary) = outcome else {
+            panic!("stored metadata without validators finalizes on length alone");
+        };
+        assert_eq!(summary.received_bytes, 16);
+        assert!(dir.path().join("file.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn handle_416_restarts_when_a_stored_etag_is_omitted() {
+        // The reported bug: the 416 omits the saved ETag. The old
+        // `contradicted` check only fired when both values existed and
+        // differed, so this silently finalized a possibly-replaced file.
+        let meta = metadata_with(Some("\"v1\""), Some(LM));
+        let (outcome, dir) = run_handle_416(Some(meta), None, Some(LM)).await;
+        assert!(
+            matches!(outcome, Range416::Restart),
+            "a stored ETag omitted from the 416 response must restart, not finalize"
+        );
+        assert!(!dir.path().join("file.bin").exists());
+        assert!(!dir.path().join("file.bin.nova-part").exists());
+    }
+
+    #[tokio::test]
+    async fn handle_416_finalizes_when_stored_validators_match() {
+        let meta = metadata_with(Some("\"v1\""), Some(LM));
+        let (outcome, dir) = run_handle_416(Some(meta), Some("\"v1\""), Some(LM)).await;
+        let Range416::Finalized(summary) = outcome else {
+            panic!("a 416 whose validators match the saved ones must finalize");
+        };
+        assert_eq!(summary.received_bytes, 16);
+        assert!(dir.path().join("file.bin").exists());
     }
 }

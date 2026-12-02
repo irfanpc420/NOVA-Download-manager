@@ -30,6 +30,11 @@ struct Behavior {
     wrong_range_start: Option<u64>,
     omit_content_length_on_206: bool,
     etag: String,
+    last_modified: String,
+    omit_etag_on_416: bool,
+    omit_last_modified_on_416: bool,
+    seed_omit_etag: bool,
+    seed_omit_last_modified: bool,
     requests: AtomicUsize,
 }
 
@@ -42,6 +47,11 @@ impl Behavior {
             wrong_range_start: None,
             omit_content_length_on_206: false,
             etag: ETAG_V1.to_string(),
+            last_modified: LAST_MODIFIED.to_string(),
+            omit_etag_on_416: false,
+            omit_last_modified_on_416: false,
+            seed_omit_etag: false,
+            seed_omit_last_modified: false,
             requests: AtomicUsize::new(0),
         }
     }
@@ -52,16 +62,20 @@ fn range_handler(state: Arc<Mutex<Behavior>>) -> impl Fn(&Request) -> Response {
         let behavior = state.lock().unwrap();
         behavior.requests.fetch_add(1, Ordering::SeqCst);
         if let Some(chunks) = behavior.chunked.clone() {
-            return Response::new(200, Vec::new())
-                .header("ETag", &behavior.etag.clone())
-                .header("Last-Modified", LAST_MODIFIED)
-                .chunked(chunks);
+            let mut response = Response::new(200, Vec::new()).chunked(chunks);
+            if !behavior.seed_omit_etag {
+                response = response.header("ETag", &behavior.etag.clone());
+            }
+            if !behavior.seed_omit_last_modified {
+                response = response.header("Last-Modified", &behavior.last_modified.clone());
+            }
+            return response;
         }
         let range = req.headers.get("range").cloned();
         if behavior.ignore_range || range.is_none() {
             return Response::new(200, BODY.to_vec())
                 .header("ETag", &behavior.etag.clone())
-                .header("Last-Modified", LAST_MODIFIED);
+                .header("Last-Modified", &behavior.last_modified.clone());
         }
         let range = range.unwrap();
         let start: u64 = range
@@ -70,10 +84,15 @@ fn range_handler(state: Arc<Mutex<Behavior>>) -> impl Fn(&Request) -> Response {
             .and_then(|r| r.parse().ok())
             .unwrap_or(u64::MAX);
         if behavior.force_416 || start >= BODY.len() as u64 {
-            return Response::new(416, Vec::new())
-                .header("Content-Range", &format!("bytes */{}", BODY.len()))
-                .header("ETag", &behavior.etag.clone())
-                .header("Last-Modified", LAST_MODIFIED);
+            let mut response = Response::new(416, Vec::new())
+                .header("Content-Range", &format!("bytes */{}", BODY.len()));
+            if !behavior.omit_etag_on_416 {
+                response = response.header("ETag", &behavior.etag.clone());
+            }
+            if !behavior.omit_last_modified_on_416 {
+                response = response.header("Last-Modified", &behavior.last_modified.clone());
+            }
+            return response;
         }
         let start = behavior.wrong_range_start.unwrap_or(start);
         let end = BODY.len() as u64 - 1;
@@ -91,7 +110,7 @@ fn range_handler(state: Arc<Mutex<Behavior>>) -> impl Fn(&Request) -> Response {
                 &format!("bytes {start}-{end}/{}", BODY.len()),
             )
             .header("ETag", &behavior.etag.clone())
-            .header("Last-Modified", LAST_MODIFIED);
+            .header("Last-Modified", &behavior.last_modified.clone());
         if behavior.omit_content_length_on_206 {
             response = response.without_content_length();
         }
@@ -171,6 +190,33 @@ async fn seed_partial(
         "resume metadata must remain after cancellation"
     );
     std::fs::metadata(&part).unwrap().len()
+}
+
+/// Seed a partial, then extend it to the full body by hand: a transfer
+/// that received every byte but was cancelled before finalization leaves
+/// exactly this on disk. The next resume request therefore gets a 416
+/// (its Range start equals the body length).
+async fn seed_complete_partial(server: &TestServer, behavior: &Arc<Mutex<Behavior>>, dest: &Path) {
+    let seeded = seed_partial(server, behavior, dest, 10).await;
+    assert_eq!(seeded, 10);
+    let (part, _) = sidecar_paths(
+        dest.parent().unwrap(),
+        dest.file_name().unwrap().to_str().unwrap(),
+    );
+    let part = part.expect("a partial file must remain after cancellation");
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .unwrap();
+        file.write_all(&BODY[10..]).unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(&part).unwrap().len(),
+        BODY.len() as u64,
+        "the partial must now hold the complete body"
+    );
 }
 
 #[tokio::test]
@@ -423,4 +469,239 @@ async fn discard_resume_state_allows_a_fresh_start() {
     .expect("a fresh start after discard must complete");
     assert!(!summary.resumed);
     assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+}
+
+/// 416 strict-validator regression tests (ChatGPT audit of PR #2):
+/// `handle_416` may finalize a complete partial only when every
+/// validator stored in the sidecar is present in the 416 response AND
+/// equal to the saved value. An omitted or changed validator restarts
+/// from byte zero instead of finalizing bytes the server may no longer
+/// serve.
+
+#[tokio::test]
+async fn etag_omitted_on_416_restarts_from_zero() {
+    // The reported bug: the 416 omits the saved ETag. Finalizing on
+    // length alone would accept bytes the server may no longer serve.
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        let mut guard = behavior.lock().unwrap();
+        guard.chunked = None;
+        guard.omit_etag_on_416 = true;
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 omitting a saved ETag must restart, not fail");
+    assert!(!summary.resumed, "the restart is a fresh download");
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    // Two more requests: the 416, then the fresh download from zero.
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 2
+    );
+}
+
+#[tokio::test]
+async fn etag_changed_on_416_restarts_from_zero() {
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        let mut guard = behavior.lock().unwrap();
+        guard.chunked = None;
+        guard.etag = ETAG_V2.to_string();
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 with a changed ETag must restart, not fail");
+    assert!(!summary.resumed, "the restart is a fresh download");
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 2
+    );
+}
+
+#[tokio::test]
+async fn etag_unchanged_on_416_finalizes_without_redownload() {
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        behavior.lock().unwrap().chunked = None;
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 with matching validators must finalize");
+    assert!(summary.resumed);
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    // Exactly one more request (the Range request answered 416) — no body
+    // was re-downloaded.
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 1
+    );
+}
+
+#[tokio::test]
+async fn last_modified_changed_on_416_restarts_from_zero() {
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        let mut guard = behavior.lock().unwrap();
+        guard.chunked = None;
+        guard.last_modified = "Wed, 02 Dec 2026 01:00:00 GMT".to_string();
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 with a changed Last-Modified must restart, not fail");
+    assert!(!summary.resumed, "the restart is a fresh download");
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 2
+    );
+}
+
+#[tokio::test]
+async fn last_modified_only_finalizes_on_416() {
+    // The seed sends no ETag, so only Last-Modified is stored; a 416
+    // carrying that same value finalizes even though an ETag is present
+    // in the response (it was never a stored validator).
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    {
+        behavior.lock().unwrap().seed_omit_etag = true;
+    }
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        behavior.lock().unwrap().chunked = None;
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 with the stored Last-Modified matching must finalize");
+    assert!(summary.resumed);
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 1
+    );
+}
+
+#[tokio::test]
+async fn last_modified_omitted_on_416_restarts_from_zero() {
+    // Mirror of the ETag omission case for the second validator.
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        let mut guard = behavior.lock().unwrap();
+        guard.chunked = None;
+        guard.omit_last_modified_on_416 = true;
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a 416 omitting a saved Last-Modified must restart, not fail");
+    assert!(!summary.resumed, "the restart is a fresh download");
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 2
+    );
+}
+
+#[tokio::test]
+async fn validatorless_partial_restarts_fresh_without_416_finalize() {
+    // The seed sends no validators at all, so the saved metadata holds
+    // none. The public loader discards validator-less sidecars before
+    // any request is sent, so no 416 finalize can happen here — the
+    // download restarts cleanly from zero instead. The 416 length-only
+    // finalize for validator-less state itself is covered by the
+    // `handle_416` unit tests in core/src/resume.rs.
+    let (server, behavior) = start_server().await;
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    {
+        let mut guard = behavior.lock().unwrap();
+        guard.seed_omit_etag = true;
+        guard.seed_omit_last_modified = true;
+    }
+    seed_complete_partial(&server, &behavior, &dest).await;
+    {
+        behavior.lock().unwrap().chunked = None;
+    }
+    let requests_before = behavior.lock().unwrap().requests.load(Ordering::SeqCst);
+    let summary = download_resumable_with_options(
+        &server.url("/file"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        TransferOptions::for_tests(),
+    )
+    .await
+    .expect("a validator-less partial must restart fresh, not fail");
+    assert!(!summary.resumed, "the restart is a fresh download");
+    assert_eq!(summary.received_bytes, BODY.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    // Exactly one more request: a plain 200, no Range request at all.
+    assert_eq!(
+        behavior.lock().unwrap().requests.load(Ordering::SeqCst),
+        requests_before + 1
+    );
 }
