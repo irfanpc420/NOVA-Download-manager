@@ -161,9 +161,15 @@ async fn seed_partial(
         matches!(result, Err(ResumeError::Cancelled)),
         "seeding must end in Cancelled, got {result:?}"
     );
-    let (part, meta) = sidecar_paths(dest.parent().unwrap(), dest.file_name().unwrap().to_str().unwrap());
+    let (part, meta) = sidecar_paths(
+        dest.parent().unwrap(),
+        dest.file_name().unwrap().to_str().unwrap(),
+    );
     let part = part.expect("a partial file must remain after cancellation");
-    assert!(meta.is_some(), "resume metadata must remain after cancellation");
+    assert!(
+        meta.is_some(),
+        "resume metadata must remain after cancellation"
+    );
     std::fs::metadata(&part).unwrap().len()
 }
 
@@ -213,7 +219,10 @@ async fn server_ignoring_range_restarts_from_zero() {
     )
     .await
     .expect("a server ignoring Range must still complete from zero");
-    assert!(!summary.resumed, "an ignored Range is a fresh download, not a resume");
+    assert!(
+        !summary.resumed,
+        "an ignored Range is a fresh download, not a resume"
+    );
     assert_eq!(summary.received_bytes, BODY.len() as u64);
     // The file must be exactly the body, not the partial + the body.
     assert_eq!(std::fs::read(&dest).unwrap(), BODY);
@@ -270,7 +279,10 @@ async fn changed_validator_is_rejected_and_partial_discarded() {
         "a changed ETag must be rejected, got {result:?}"
     );
     let (part, meta) = sidecar_paths(dir.path(), "file.bin");
-    assert!(part.is_none() && meta.is_none(), "partial state must be discarded");
+    assert!(
+        part.is_none() && meta.is_none(),
+        "partial state must be discarded"
+    );
     // A fresh attempt with the new validator completes.
     let summary = download_resumable_with_options(
         &server.url("/file"),
@@ -324,7 +336,10 @@ async fn complete_partial_finalizes_on_416_without_redownload() {
     let part = part.expect("a partial file must remain after cancellation");
     {
         use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&part).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .unwrap();
         file.write_all(&BODY[10..]).unwrap();
     }
     assert_eq!(

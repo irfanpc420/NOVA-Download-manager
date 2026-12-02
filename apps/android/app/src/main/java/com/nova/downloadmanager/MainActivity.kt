@@ -117,7 +117,9 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 try {
                                     val uri = Uri.parse(clean)
-                                    val fileName = uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "nova-download"
+                                    val fileName = sanitizeFileName(
+                                        uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "nova-download"
+                                    )
                                     val request = DownloadManager.Request(uri)
                                         .setTitle(fileName)
                                         .setDescription("NOVA Download Manager")
@@ -183,13 +185,19 @@ class MainActivity : ComponentActivity() {
                                         } else if (row.status == "Failed") {
                                             TextButton(onClick = {
                                                 try {
+                                                    // The stored title was sanitized when the
+                                                    // download was created, but sanitize again:
+                                                    // the title is untrusted data (it came from
+                                                    // a URL) and the retry path must never let
+                                                    // a separator reach the destination.
+                                                    val retryName = sanitizeFileName(row.title)
                                                     val retry = DownloadManager.Request(Uri.parse(row.sourceUrl))
-                                                        .setTitle(row.title)
+                                                        .setTitle(retryName)
                                                         .setDescription("Retry · NOVA Download Manager")
                                                         .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                                                         .setAllowedOverMetered(true)
                                                         .setAllowedOverRoaming(false)
-                                                        .setDestinationInExternalFilesDir(this@MainActivity, Environment.DIRECTORY_DOWNLOADS, row.title)
+                                                        .setDestinationInExternalFilesDir(this@MainActivity, Environment.DIRECTORY_DOWNLOADS, retryName)
                                                     manager.enqueue(retry)
                                                     message = "Retry queued."
                                                 } catch (e: Exception) { message = e.message ?: "Retry failed." }

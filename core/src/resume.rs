@@ -16,6 +16,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::limits::{check_free_space, exceeded_limit, SPACE_CHECK_INTERVAL_BYTES};
 use crate::net::{build_client, TransferOptions};
 use crate::url_policy::validate_download_url_with_policy;
 
@@ -60,6 +61,21 @@ pub enum ResumeError {
     LengthMismatch,
     #[error("resume metadata is invalid; partial data was discarded")]
     InvalidMetadata,
+    #[error("transfer exceeds the configured size limit of {limit} bytes")]
+    TransferTooLarge { limit: u64, total: Option<u64> },
+    #[error("not enough free space: {needed} bytes needed, {available} bytes available")]
+    InsufficientSpace { needed: u64, available: u64 },
+}
+
+impl From<crate::limits::LimitsError> for ResumeError {
+    fn from(error: crate::limits::LimitsError) -> Self {
+        match error {
+            crate::limits::LimitsError::InsufficientSpace { needed, available } => {
+                ResumeError::InsufficientSpace { needed, available }
+            }
+            crate::limits::LimitsError::Io(error) => ResumeError::Io(error),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -383,7 +399,14 @@ pub async fn download_resumable_with_options(
         let status = response.status();
         headers = response.headers().clone();
         if offset > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            match handle_416(&headers, &metadata, &part_path, &metadata_path, &destination).await?
+            match handle_416(
+                &headers,
+                &metadata,
+                &part_path,
+                &metadata_path,
+                &destination,
+            )
+            .await?
             {
                 Range416::Finalized(summary) => return Ok(summary),
                 Range416::Restart => {
@@ -394,63 +417,64 @@ pub async fn download_resumable_with_options(
             }
         }
         if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let range = header_text(&headers, CONTENT_RANGE)
-            .and_then(|v| parse_content_range(&v))
-            .ok_or(ResumeError::InvalidContentRange)?;
-        if range.0 != offset || range.1 < range.0 {
-            return Err(ResumeError::InvalidContentRange);
-        }
-        let old = metadata.as_ref().ok_or(ResumeError::InvalidMetadata)?;
-        let new_etag = header_text(&headers, ETAG);
-        let new_modified = header_text(&headers, LAST_MODIFIED);
-        if old
-            .etag
-            .as_ref()
-            .is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
-            || old
-                .last_modified
+            let range = header_text(&headers, CONTENT_RANGE)
+                .and_then(|v| parse_content_range(&v))
+                .ok_or(ResumeError::InvalidContentRange)?;
+            if range.0 != offset || range.1 < range.0 {
+                return Err(ResumeError::InvalidContentRange);
+            }
+            let old = metadata.as_ref().ok_or(ResumeError::InvalidMetadata)?;
+            let new_etag = header_text(&headers, ETAG);
+            let new_modified = header_text(&headers, LAST_MODIFIED);
+            if old
+                .etag
                 .as_ref()
-                .is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v))
-        {
-            let _ = fs::remove_file(&part_path).await;
-            let _ = fs::remove_file(&metadata_path).await;
-            return Err(ResumeError::ValidatorChanged);
-        }
-        if let Some(total) = range.2 {
-            if range.1.checked_add(1) != Some(total) {
-                return Err(ResumeError::InvalidContentRange);
+                .is_some_and(|v| new_etag.as_ref().is_some_and(|n| n != v))
+                || old
+                    .last_modified
+                    .as_ref()
+                    .is_some_and(|v| new_modified.as_ref().is_some_and(|n| n != v))
+            {
+                let _ = fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&metadata_path).await;
+                return Err(ResumeError::ValidatorChanged);
             }
-        }
-        // Expected body length for this response: prefer Content-Length, but
-        // a 206 without Content-Length is still verifiable from the
-        // Content-Range itself (end - start + 1). If both are present and
-        // disagree, the response is malformed.
-        let range_len = range.1 - range.0 + 1;
-        match response.content_length() {
-            Some(len) if len != range_len => {
-                return Err(ResumeError::InvalidContentRange);
+            if let Some(total) = range.2 {
+                if range.1.checked_add(1) != Some(total) {
+                    return Err(ResumeError::InvalidContentRange);
+                }
             }
-            Some(len) => expected_range_bytes = Some(len),
-            None => expected_range_bytes = Some(range_len),
+            // Expected body length for this response: prefer Content-Length, but
+            // a 206 without Content-Length is still verifiable from the
+            // Content-Range itself (end - start + 1). If both are present and
+            // disagree, the response is malformed.
+            let range_len = range.1 - range.0 + 1;
+            match response.content_length() {
+                Some(len) if len != range_len => {
+                    return Err(ResumeError::InvalidContentRange);
+                }
+                Some(len) => expected_range_bytes = Some(len),
+                None => expected_range_bytes = Some(range_len),
+            }
+            total_bytes = range.2.or(old.total_bytes);
+            resumed = true;
+            break;
+        } else if status == reqwest::StatusCode::OK {
+            // Range was ignored or the server changed representation: never append a full 200 body.
+            offset = 0;
+            total_bytes = response.content_length();
+            metadata = None;
+            break;
+        } else if status.is_redirection() {
+            // A redirect response only reaches this point when the redirect policy
+            // refused to follow it, i.e. the target violated the URL policy.
+            // Valid redirects are always followed by the policy.
+            let target =
+                header_text(&headers, LOCATION).unwrap_or_else(|| "<unknown target>".into());
+            return Err(ResumeError::InvalidRedirect(target));
+        } else {
+            return Err(ResumeError::HttpStatus(status));
         }
-        total_bytes = range.2.or(old.total_bytes);
-        resumed = true;
-        break;
-    } else if status == reqwest::StatusCode::OK {
-        // Range was ignored or the server changed representation: never append a full 200 body.
-        offset = 0;
-        total_bytes = response.content_length();
-        metadata = None;
-        break;
-    } else if status.is_redirection() {
-        // A redirect response only reaches this point when the redirect policy
-        // refused to follow it, i.e. the target violated the URL policy.
-        // Valid redirects are always followed by the policy.
-        let target = header_text(&headers, LOCATION).unwrap_or_else(|| "<unknown target>".into());
-        return Err(ResumeError::InvalidRedirect(target));
-    } else {
-        return Err(ResumeError::HttpStatus(status));
-    }
     }
 
     let new_metadata = ResumeMetadata {
@@ -461,6 +485,23 @@ pub async fn download_resumable_with_options(
             .or_else(|| metadata.as_ref().and_then(|m| m.last_modified.clone())),
         total_bytes,
     };
+    // Size policy: a known total (or an already-held partial) above the
+    // configured cap is refused before any byte is written. An unknown total
+    // is enforced as bytes arrive, in the stream loop below.
+    if let Some(limit) = exceeded_limit(total_bytes, offset, options.max_transfer_bytes) {
+        return Err(ResumeError::TransferTooLarge {
+            limit,
+            total: total_bytes,
+        });
+    }
+    // Preflight free-space check on the destination filesystem. A failed
+    // check leaves the partial data in place, so the user can free space
+    // and resume.
+    check_free_space(
+        &destination,
+        total_bytes.map(|t| t.saturating_sub(offset)),
+        options.free_space_reserve_bytes,
+    )?;
     let serialized = serde_json::to_vec(&new_metadata).map_err(|_| ResumeError::InvalidMetadata)?;
     fs::write(&metadata_path, serialized).await?;
 
@@ -481,6 +522,7 @@ pub async fn download_resumable_with_options(
     }
     let mut received = offset;
     let mut stream = response.bytes_stream();
+    let mut next_space_check_at = offset.saturating_add(SPACE_CHECK_INTERVAL_BYTES);
     loop {
         let next = tokio::select! {
             _ = cancellation.cancelled() => {
@@ -499,6 +541,32 @@ pub async fn download_resumable_with_options(
         }
         output.write_all(&chunk).await?;
         received = received.saturating_add(chunk.len() as u64);
+        // Size policy for unknown totals: refuse as soon as the received
+        // bytes pass the cap. The partial is retained, so the transfer can
+        // resume if the cap is raised — but it will hit the same refusal
+        // while the cap stays below the total.
+        if let Some(limit) = exceeded_limit(total_bytes, received, options.max_transfer_bytes) {
+            output.flush().await?;
+            output.sync_all().await?;
+            return Err(ResumeError::TransferTooLarge {
+                limit,
+                total: total_bytes,
+            });
+        }
+        // The disk can fill up mid-transfer; re-check free space as bytes
+        // arrive instead of trusting the preflight check alone.
+        if received >= next_space_check_at {
+            if let Err(error) = check_free_space(
+                &destination,
+                total_bytes.map(|t| t.saturating_sub(received)),
+                options.free_space_reserve_bytes,
+            ) {
+                output.flush().await?;
+                output.sync_all().await?;
+                return Err(error.into());
+            }
+            next_space_check_at = received.saturating_add(SPACE_CHECK_INTERVAL_BYTES);
+        }
         if let Some(tx) = &progress {
             let _ = tx.send(ResumeProgress {
                 received_bytes: received,

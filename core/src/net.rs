@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use reqwest::dns::{Name, Resolve};
 
+use crate::limits::DEFAULT_FREE_SPACE_RESERVE_BYTES;
 use crate::url_policy::{is_public_ip, validate_download_url_with_policy, UrlPolicyError};
 
 /// Options shared by every transfer entry point.
@@ -33,6 +34,10 @@ pub struct TransferOptions {
     /// default: a download manager must stay usable for large legitimate
     /// files; a cap is an explicit user choice, not a silent default).
     pub max_transfer_bytes: Option<u64>,
+    /// Bytes to keep free on the destination filesystem beyond the transfer
+    /// itself. Default 16 MiB: a download must never fill the disk to the
+    /// last byte.
+    pub free_space_reserve_bytes: u64,
     /// Maximum time with no data received before a transfer is treated as
     /// stalled. Default 60 seconds.
     pub idle_timeout: Duration,
@@ -45,6 +50,7 @@ impl Default for TransferOptions {
         Self {
             allow_loopback: false,
             max_transfer_bytes: None,
+            free_space_reserve_bytes: DEFAULT_FREE_SPACE_RESERVE_BYTES,
             idle_timeout: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(20),
         }

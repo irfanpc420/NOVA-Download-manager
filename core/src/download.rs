@@ -6,6 +6,7 @@ use tokio::{io::AsyncWriteExt, sync::mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::limits::{check_free_space, exceeded_limit, SPACE_CHECK_INTERVAL_BYTES};
 use crate::net::{build_client, TransferOptions};
 use crate::url_policy::validate_download_url_with_policy;
 
@@ -42,6 +43,21 @@ pub enum DownloadError {
     InvalidRedirect(String),
     #[error("received byte count did not match Content-Length")]
     LengthMismatch,
+    #[error("transfer exceeds the configured size limit of {limit} bytes")]
+    TransferTooLarge { limit: u64, total: Option<u64> },
+    #[error("not enough free space: {needed} bytes needed, {available} bytes available")]
+    InsufficientSpace { needed: u64, available: u64 },
+}
+
+impl From<crate::limits::LimitsError> for DownloadError {
+    fn from(error: crate::limits::LimitsError) -> Self {
+        match error {
+            crate::limits::LimitsError::InsufficientSpace { needed, available } => {
+                DownloadError::InsufficientSpace { needed, available }
+            }
+            crate::limits::LimitsError::Io(error) => DownloadError::Io(error),
+        }
+    }
 }
 
 /// Convenience entry point for callers that do not need cancellation.
@@ -135,8 +151,21 @@ pub async fn download_to_path_cancellable_with_options(
         }
 
         let total_bytes = response.content_length();
+        // Size policy: a known total above the configured cap is refused
+        // before any byte is written. An unknown total is enforced as bytes
+        // arrive, in the loop below.
+        if let Some(limit) = exceeded_limit(total_bytes, 0, options.max_transfer_bytes) {
+            return Err(DownloadError::TransferTooLarge {
+                limit,
+                total: total_bytes,
+            });
+        }
+        // Preflight free-space check on the destination filesystem.
+        check_free_space(&destination, total_bytes, options.free_space_reserve_bytes)?;
+
         let mut received_bytes = 0_u64;
         let mut stream = response.bytes_stream();
+        let mut next_space_check_at = SPACE_CHECK_INTERVAL_BYTES;
 
         loop {
             let next = tokio::select! {
@@ -150,6 +179,27 @@ pub async fn download_to_path_cancellable_with_options(
                 result = output.write_all(&chunk) => result?,
             }
             received_bytes = received_bytes.saturating_add(chunk.len() as u64);
+            // Size policy for unknown totals: refuse as soon as the received
+            // bytes pass the cap. The temporary file is discarded by the
+            // caller, so nothing is left behind.
+            if let Some(limit) =
+                exceeded_limit(total_bytes, received_bytes, options.max_transfer_bytes)
+            {
+                return Err(DownloadError::TransferTooLarge {
+                    limit,
+                    total: total_bytes,
+                });
+            }
+            // The disk can fill up mid-transfer; re-check free space as
+            // bytes arrive instead of trusting the preflight check alone.
+            if received_bytes >= next_space_check_at {
+                check_free_space(
+                    &destination,
+                    total_bytes.map(|t| t.saturating_sub(received_bytes)),
+                    options.free_space_reserve_bytes,
+                )?;
+                next_space_check_at = received_bytes.saturating_add(SPACE_CHECK_INTERVAL_BYTES);
+            }
             if let Some(sender) = &progress {
                 let _ = sender.send(DownloadProgress {
                     received_bytes,
